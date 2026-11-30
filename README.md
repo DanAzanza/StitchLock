@@ -52,13 +52,20 @@ All showcase cases use **100% synthetic, trademark-free studio assets** (front p
 ### Case 1: Minimalist Full-Zip Track Jacket — Left-Chest Hexagon Compass Crest & `'KOVA'` Embroidery
 ![Case 1 Verification Report](docs/assets/kova_zip_jacket_verification_report.png)
 
-### Case 2: Sage-Olive Fleece Sweatpants — Right-Thigh Terracotta Twin-Mountain Oval Patch
+### Case 2: Sage-Olive Fleece Sweatpants — Misplaced Patch Erase + High-Thigh Twin-Mountain Insert (`2 Defects`)
 ![Case 2 Verification Report](docs/assets/sage_sweatpant_verification_report.png)
 
-| Case ID | Garment Detail | Localization Strategy | Backend | Unmasked Pixels Verified | `unmasked_max_abs_diff` | `unmasked_changed_pixels` | `unmasked_ssim` | Status |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `kova_zip_jacket` | White hexagonal compass crest and `KOVA` chest embroidery | `qwen3_vl_8b + vlm_grounded_box` | `comfyui_qwen_2_1` | `1,006,576 / 1,048,576` | **`0`** | **`0 (0.0000%)`** | **`1.0000`** | **PASS** |
-| `sage_sweatpant` | Small rust-terracotta and cream oval twin-mountain crest | `qwen3_vl_8b + vlm_grounded_box` | `comfyui_qwen_2_1` | `1,028,136 / 1,048,576` | **`0`** | **`0 (0.0000%)`** | **`1.0000`** | **PASS** |
+### Case 3: Draped Oversized Hoodie — Standalone `'NEXORA'` Logo (`ReferenceType.LOGO`, `BiRefNet` Silhouette + 2.5D Surface Warp + `DifferentialDiffusion`)
+![Case 3 Verification Report](docs/assets/draped_hoodie_nexora_verification_report.png)
+
+| Case ID | Garment Detail | Localization Strategy | Backend | Unmasked Pixels Verified | `unmasked_max_abs_diff` | `unmasked_changed_pixels` | `unmasked_ssim` | Critic (`--refine`) | Status |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `kova_zip_jacket` | Hexagonal compass crest and `KOVA` chest embroidery | `qwen3_vl_8b + vlm_grounded_box` | `comfyui_qwen_2_1` | `1,008,676 / 1,048,576` | **`0`** | **`0 (0.0000%)`** | **`1.0000`** | `PASS` (1 try) | **PASS** |
+| `sage_sweatpant` | Misplaced patch erase + oval twin-mountain insert (`2 defects`) | `qwen3_vl_8b + vlm_grounded_box (2 defects)` | `comfyui_qwen_2_1` | `1,013,340 / 1,048,576` | **`0`** | **`0 (0.0000%)`** | **`1.0000`** | `PASS` (1 try) | **PASS** |
+| `draped_hoodie_nexora` | Back-of-hoodie `'VERGE'` replace with standalone `'NEXORA'` artwork | `qwen3_vl_8b + vlm_grounded_box` | `comfyui_qwen_2_1` | `931,360 / 1,048,576` | **`0`** | **`0 (0.0000%)`** | **`1.0000`** | `PASS` (1 try) | **PASS** |
+
+> [!NOTE]
+> **Reproducible 7-Case Live `--refine` Benchmark ([`docs/eval_baseline.json`](docs/eval_baseline.json))**: Running `python run_batch.py --refine` across all 7 synthetic benchmark cases (`burgundy_quarter_zip`, `cobalt_oversized_tee`, `cream_crewneck`, `draped_hoodie_nexora`, `ember_hoodie`, `kova_zip_jacket`, `sage_sweatpant`) achieved **7 / 7 PASS (100.0%)**, **7 / 7 Pixel-Locked (`unmasked_max_abs_diff == 0`, `unmasked_ssim == 1.0000`)**, `vlm_post_check_passed == true` on every case, Mean Masked Similarity `0.3331` (`+0.0038` mean delta over input). Verify offline at any time via `python scripts/evaluate.py --baseline docs/eval_baseline.json`.
 
 ---
 
@@ -120,6 +127,7 @@ StitchLocker/
 ├── run_batch.py                        # Zero-touch CLI batch runner (fails fast if ComfyUI offline)
 ├── app.py                              # Gradio 6.0+ 2-Column Artist Studio UI with `+ Add Look` pop-up
 ├── docs/
+│   ├── eval_baseline.json              # Reproducible 7-case offline evaluation baseline for --baseline ratchet
 │   └── assets/                         # Artist Studio UI & verification showcase screenshots
 ├── workflows/
 │   ├── birefnet_silhouette_api.json    # ComfyUI Core graph (LoadBackgroundRemovalModel + RemoveBackground)
@@ -132,7 +140,8 @@ StitchLocker/
 ├── src/
 │   ├── models.py                       # Immutable domain dataclasses, config loader & path safety guards
 │   ├── vlm_parsing.py                  # Pure Qwen3-VL prompt templates, JSON parsing & defect action inference
-│   ├── vlm_heuristics.py               # Configurable CV box refinement, 3x3 garment scan & shift-splitting heuristics
+│   ├── vlm_heuristics.py               # Configurable CV box refinement, garment bounds & shift-splitting heuristics
+│   ├── emblem_scanner.py               # Micro-emblem 3x3 garment scan & contrast-correlation detector
 │   ├── vlm_inspector.py                # Stage 0: Qwen3-VL-8B defect inspection, grounding & opt-in post-check
 │   ├── auto_masker.py                  # Stage 1: Full-frame mask & reference alignment engine
 │   ├── surface_warp.py                 # 2.5D torso cylinder wrap, slope fit, fold displacement & relighting
@@ -237,8 +246,8 @@ python setup_test_cases.py
 python run_batch.py
 python run_batch.py --refine
 
-# 4. Evaluate saved outputs and check against an optional baseline ratchet
-python scripts/evaluate.py
+# 4. Evaluate saved outputs against the checked-in baseline ratchet
+python scripts/evaluate.py --baseline docs/eval_baseline.json
 
 # 5. Launch interactive Artist Studio UI (auto-opens http://127.0.0.1:7860 in browser)
 python app.py
