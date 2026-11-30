@@ -15,6 +15,7 @@ from PIL import Image
 from src.auto_masker import AutoMasker
 from src.comfy_client import ComfyQwenBridge
 from src.compositor import PixelLockCompositor
+from src.emblem_scanner import detect_micro_emblem_defect
 from src.models import (
     CaseManifest,
     ComfyConfig,
@@ -29,7 +30,6 @@ from src.models import (
 from src.pipeline import GarmentCorrectionPipeline, extract_reference_detail_crop
 from src.verifier import PixelLockVerifier
 from src.vlm_heuristics import (
-    detect_micro_emblem_defect,
     has_graphic_contrast,
     segment_garment_bounds,
     tighten_ref_box_to_salient,

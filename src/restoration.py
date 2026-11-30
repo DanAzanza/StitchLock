@@ -33,6 +33,7 @@ from src.models import (
 )
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector
+from src.vlm_parsing import build_neutral_verification_focus
 
 LOGGER = logging.getLogger("garment_fix.restoration")
 _DEFAULT_LOGO_TWO_PASS = LogoTwoPassConfig()
@@ -526,7 +527,10 @@ def _evaluate_candidate_critic(
     return inspector.critique_repaired_detail(
         repaired_rgb=repaired_view,
         ref_rgb=ref_view,
-        target_detail=manifest.target_detail,
+        target_detail=build_neutral_verification_focus(
+            manifest.garment_category, manifest.target_detail
+        ),
         case_id=f"{manifest.case_id}_try{attempt_idx}",
         server_url=active_server,
+        reference_type=manifest.reference_type,
     )

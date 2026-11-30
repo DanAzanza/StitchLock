@@ -1044,3 +1044,68 @@ def test_differential_diffusion_birefnet_capabilities_and_critic_parser(
     )
     with pytest.raises(ComfyExecutionError, match="BiRefNet workflow template not found"):
         missing_biref_bridge.build_birefnet_payload("in.png", "out")
+
+
+def test_critic_and_post_check_select_logo_specific_prompts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ReferenceType.LOGO routes VLM critic/post-check to standalone logo artwork prompts."""
+    inspector = Qwen3VLInspector(
+        ComfyConfig(),
+        ROOT_DIR / "workflows" / "qwen3_vl_inspector_api.json",
+    )
+    recorded_prompts: list[str] = []
+
+    def _fake_post_pair(**kw: object) -> str:
+        prompt_text = str(kw.get("prompt", ""))
+        recorded_prompts.append(prompt_text)
+        if "issue_type" in prompt_text:
+            return '{"passed": true, "issue_type": "ok", "reason": "Aligned match"}'
+        return '{"passed": true, "reason": "Match"}'
+
+    monkeypatch.setattr(inspector, "_run_post_pair_prompt", _fake_post_pair)
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+
+    verdict_logo = inspector.critique_repaired_detail(
+        repaired_rgb=rgb,
+        ref_rgb=rgb,
+        target_detail="Repaired hoodie back logo",
+        case_id="nexora",
+        server_url="http://127.0.0.1:8000",
+        reference_type=ReferenceType.LOGO,
+    )
+    assert verdict_logo.passed is True
+    assert "standalone digital logo" in recorded_prompts[-1]
+
+    verdict_garment = inspector.critique_repaired_detail(
+        repaired_rgb=rgb,
+        ref_rgb=rgb,
+        target_detail="Repaired tee chest embroidery",
+        case_id="kova",
+        server_url="http://127.0.0.1:8000",
+        reference_type=ReferenceType.GARMENT,
+    )
+    assert verdict_garment.passed is True
+    assert "standalone digital logo" not in recorded_prompts[-1]
+
+    ok_logo, _ = inspector.verify_repaired_detail(
+        repaired_rgb=rgb,
+        ref_rgb=rgb,
+        target_detail="Repaired hoodie back logo",
+        case_id="nexora",
+        server_url="http://127.0.0.1:8000",
+        reference_type=ReferenceType.LOGO,
+    )
+    assert ok_logo is True
+    assert "standalone digital logo" in recorded_prompts[-1]
+
+    ok_garment, _ = inspector.verify_repaired_detail(
+        repaired_rgb=rgb,
+        ref_rgb=rgb,
+        target_detail="Repaired tee chest embroidery",
+        case_id="kova",
+        server_url="http://127.0.0.1:8000",
+        reference_type=ReferenceType.GARMENT,
+    )
+    assert ok_garment is True
+    assert "standalone digital logo" not in recorded_prompts[-1]

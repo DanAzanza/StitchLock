@@ -45,7 +45,7 @@ from src.restoration import (
 )
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector, VLMInspectionResult
-from src.vlm_parsing import infer_defect_action
+from src.vlm_parsing import build_neutral_verification_focus, infer_defect_action
 
 __all__ = [
     "REPORTS_SUBDIR",
@@ -223,9 +223,12 @@ def run_vlm_post_check(
     vlm_ok, vlm_reason = inspector.verify_repaired_detail(
         repaired_rgb=repaired_view,
         ref_rgb=ref_view,
-        target_detail=manifest.target_detail,
+        target_detail=build_neutral_verification_focus(
+            manifest.garment_category, manifest.target_detail
+        ),
         case_id=manifest.case_id,
         server_url=active_server,
+        reference_type=manifest.reference_type,
     )
     if vlm_ok:
         LOGGER.info("VLM post-check passed for '%s': %s", manifest.case_id, vlm_reason)

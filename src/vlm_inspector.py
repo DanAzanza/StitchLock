@@ -26,6 +26,10 @@ import websocket
 from numpy.typing import NDArray
 
 from src.comfy_client import encode_png_rgb, execute_comfy_prompt, upload_png_bytes
+from src.emblem_scanner import (
+    detect_micro_emblem_defect,
+    find_salient_emblem_box,
+)
 from src.models import (
     ComfyConfig,
     ComfyExecutionError,
@@ -37,8 +41,6 @@ from src.models import (
     VLMCriticVerdict,
 )
 from src.vlm_heuristics import (
-    detect_micro_emblem_defect,
-    find_salient_emblem_box,
     has_graphic_contrast,
     refine_connected_graphic_box,
     split_misplaced_defect_if_shifted,
@@ -49,6 +51,8 @@ from src.vlm_heuristics import (
 from src.vlm_parsing import (
     CRITIC_DIAGNOSTIC_PROMPT,
     DEFAULT_INSPECTION_PROMPT,
+    LOGO_CRITIC_DIAGNOSTIC_PROMPT,
+    LOGO_POST_CHECK_PROMPT,
     LOGO_REFERENCE_INSPECTION_PROMPT,
     POST_CHECK_PROMPT,
     REFERENCE_CLASSIFICATION_PROMPT,
@@ -413,12 +417,17 @@ class Qwen3VLInspector:
         target_detail: str,
         case_id: str,
         server_url: str | None = None,
+        *,
+        reference_type: ReferenceType = ReferenceType.GARMENT,
     ) -> tuple[bool, str]:
         """Verify repaired garment detail semantically against reference using Qwen3-VL."""
+        template = (
+            LOGO_POST_CHECK_PROMPT if reference_type == ReferenceType.LOGO else POST_CHECK_PROMPT
+        )
         raw_text = self._run_post_pair_prompt(
             repaired_rgb=repaired_rgb,
             ref_rgb=ref_rgb,
-            prompt=POST_CHECK_PROMPT.format(target_detail=target_detail),
+            prompt=template.format(target_detail=target_detail),
             case_id=case_id,
             server_url=server_url,
             suffix="post_check",
@@ -432,12 +441,19 @@ class Qwen3VLInspector:
         target_detail: str,
         case_id: str,
         server_url: str | None = None,
+        *,
+        reference_type: ReferenceType = ReferenceType.GARMENT,
     ) -> VLMCriticVerdict:
         """Run structured Qwen3-VL diagnostic critique to guide adaptive self-refinement."""
+        template = (
+            LOGO_CRITIC_DIAGNOSTIC_PROMPT
+            if reference_type == ReferenceType.LOGO
+            else CRITIC_DIAGNOSTIC_PROMPT
+        )
         raw_text = self._run_post_pair_prompt(
             repaired_rgb=repaired_rgb,
             ref_rgb=ref_rgb,
-            prompt=CRITIC_DIAGNOSTIC_PROMPT.format(target_detail=target_detail),
+            prompt=template.format(target_detail=target_detail),
             case_id=case_id,
             server_url=server_url,
             suffix="critic",

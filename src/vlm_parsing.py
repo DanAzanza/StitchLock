@@ -64,7 +64,9 @@ DEFAULT_INSPECTION_PROMPT = (
 
 POST_CHECK_PROMPT = (
     "Compare Image 1 (repaired On-Model detail) and Image 2 (authentic Product Reference).\n"
-    "Target detail context: {target_detail}\n"
+    "Comparison focus: {target_detail}\n"
+    "Read ONLY what is currently visible pixel-for-pixel in Image 1 and Image 2; do not assume "
+    "any defect unless directly visible right now.\n"
     "Verify STRICTLY whether the repaired garment logo, typography, colors, and emblem shapes "
     "in Image 1 match Image 2 accurately without misspelled letters, extra shapes, or "
     "un-erased remnants.\n"
@@ -74,7 +76,9 @@ POST_CHECK_PROMPT = (
 
 CRITIC_DIAGNOSTIC_PROMPT = (
     "Compare Image 1 (repaired On-Model detail) and Image 2 (authentic Product Reference).\n"
-    "Target detail context: {target_detail}\n"
+    "Comparison focus: {target_detail}\n"
+    "Inspect ONLY what is currently visible pixel-for-pixel in Image 1 and Image 2; do not assume "
+    "any prior defect unless still visually present.\n"
     "Diagnose STRICTLY whether the repaired logo, typography, scale, colors, lighting, "
     "and alignment in Image 1 match Image 2 without errors or un-erased remnants.\n"
     "If defective, classify the primary failure into one of: "
@@ -86,6 +90,65 @@ CRITIC_DIAGNOSTIC_PROMPT = (
     '{{"passed": false, "issue_type": "typography|scale|remnant|color_lighting|alignment", '
     '"reason": "...", "corrective_instruction": "..."}}'
 )
+
+LOGO_POST_CHECK_PROMPT = (
+    "Image 1 shows a repaired On-Model garment detail. Image 2 is a standalone digital logo "
+    "artwork reference (NOT a garment photo).\n"
+    "Comparison focus: {target_detail}\n"
+    "Inspect ONLY what is visible right now in Image 1 and Image 2. Verify that the repaired "
+    "logo in Image 1 matches the exact brand typography/spelling, emblem shapes, and core colors "
+    "from Image 2 without misspelled letters, leftover print remnants, or background rectangles. "
+    "Natural matte screen-print fabric texture, cloth folds, 3D perspective foreshortening, and "
+    "garment lighting adaptation (without glowing digital effects) are EXPECTED and correct.\n"
+    'Respond ONLY with valid JSON: {{"passed": true, "reason": "..."}} '
+    'or {{"passed": false, "reason": "..."}}'
+)
+
+LOGO_CRITIC_DIAGNOSTIC_PROMPT = (
+    "Image 1 shows a repaired On-Model garment detail. Image 2 is a standalone digital logo "
+    "artwork reference (NOT a garment photo).\n"
+    "Comparison focus: {target_detail}\n"
+    "Inspect ONLY what is visible right now in Image 1 and Image 2; do not assume any prior "
+    "defect unless still visually present.\n"
+    "Evaluate STRICTLY whether the printed/embroidered logo in Image 1 reproduces Image 2's "
+    "exact brand spelling/typography, emblem geometry, core colors, clean placement, and leaves "
+    "zero un-erased remnants of any old logo.\n"
+    "CRITICAL DOMAIN RULE: Because Image 2 is flat digital artwork, matte fabric ink look, "
+    "natural garment lighting, cloth folds, perspective curvature, and absence of Image 2's "
+    "backdrop card or digital glow are EXPECTED and desirable — do NOT flag matte screen-print "
+    "adaptation on cloth as a 'color_lighting' failure.\n"
+    "If defective, classify the primary failure into one of: "
+    '"typography", "scale", "remnant", "color_lighting", or "alignment", and write a short '
+    "actionable corrective_instruction for the next diffusion pass.\n"
+    "Respond ONLY with valid JSON:\n"
+    '{{"passed": true, "issue_type": "ok", "reason": "...", "corrective_instruction": ""}} '
+    "or "
+    '{{"passed": false, "issue_type": "typography|scale|remnant|color_lighting|alignment", '
+    '"reason": "...", "corrective_instruction": "..."}}'
+)
+
+
+def build_neutral_verification_focus(garment_category: str, target_detail: str) -> str:
+    """Return a neutral post-repair focus string without leaking pre-repair defect complaints."""
+    cleaned = target_detail.strip()
+    lowered = cleaned.lower()
+    pre_repair_markers = (
+        "hallucinat",
+        "misspell",
+        "incorrect",
+        "wrong",
+        "instead of",
+        "defective",
+        "missing",
+        "replace ",
+        "erase ",
+        "auto-detected",
+    )
+    if not cleaned or any(marker in lowered for marker in pre_repair_markers):
+        category = garment_category.strip() or "garment"
+        return f"Repaired {category} logo, emblem, typography, colors, and placement"
+    return cleaned
+
 
 REFERENCE_CLASSIFICATION_PROMPT = (
     "Look at Image 1. Is it a photo of a clothing garment or apparel item "
