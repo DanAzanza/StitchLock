@@ -56,6 +56,12 @@ def _print_case_report(artifact: CaseExecutionArtifact, root_dir: Path) -> None:
             per_str = ", ".join(f"{s:.4f}" for s in m.per_defect_similarities)
             sim_detail = f"{sim_detail} (min of [{per_str}])"
         print(f"  masked_reference_similarity : {sim_detail}")
+    if m.refinement_history:
+        last_try = m.refinement_history[-1]
+        print(
+            f"  Agentic Self-Refinement     : {len(m.refinement_history)} attempt(s) "
+            f"(final critic={last_try.critic_passed}, issue={last_try.issue_type})"
+        )
     print(f"  Corrected Output            : {artifact.corrected_image_path.relative_to(root_dir)}")
     print(f"  4-Panel Verification Report : {artifact.report_image_path.relative_to(root_dir)}")
 
@@ -77,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override masking localization strategy (auto_vision or manifest_roi).",
     )
+    parser.add_argument(
+        "--refine",
+        action="store_true",
+        help="Enable agentic Qwen3-VL self-refining critic retry loop.",
+    )
     args = parser.parse_args(argv)
 
     root_dir = Path(__file__).resolve().parent
@@ -88,6 +99,11 @@ def main(argv: list[str] | None = None) -> int:
             config = replace(
                 config,
                 masking=replace(config.masking, strategy=MaskingStrategy(args.strategy)),
+            )
+        if args.refine:
+            config = replace(
+                config,
+                refinement=replace(config.refinement, enabled=True),
             )
 
         # Ensure sample test cases exist if running on a fresh checkout

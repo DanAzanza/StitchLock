@@ -33,12 +33,15 @@ from src.models import (
     PipelineConfig,
     PixelBBox,
     VerificationMetrics,
+    VerificationStatus,
     resolve_safe_path,
 )
 from src.restoration import (
     RestorationPassOutput,
     execute_multi_defect_restoration,
+    extract_padded_roi,
     extract_reference_detail_crop,
+    run_self_refining_restoration,
 )
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector, VLMInspectionResult
@@ -79,20 +82,6 @@ def convert_reference_image_to_rgb(img: Image.Image) -> NDArray[np.uint8]:
     alpha_f = (alpha.astype(np.float32) / 255.0)[..., None]
     blended = rgba[:, :, :3].astype(np.float32) * alpha_f + bg_val * (1.0 - alpha_f)
     return np.clip(np.round(blended), 0, 255).astype(np.uint8)
-
-
-def extract_padded_roi(
-    image_rgb: NDArray[np.uint8], bbox: PixelBBox, pad_ratio: float = 0.08
-) -> NDArray[np.uint8]:
-    """Extract a context-padded detail crop around bbox for high-resolution VLM inspection."""
-    h, w = image_rgb.shape[:2]
-    pad_x = max(8, int(round(w * pad_ratio)))
-    pad_y = max(8, int(round(h * pad_ratio)))
-    x1 = max(0, bbox.x1 - pad_x)
-    y1 = max(0, bbox.y1 - pad_y)
-    x2 = min(w, bbox.x2 + pad_x)
-    y2 = min(h, bbox.y2 + pad_y)
-    return image_rgb[y1:y2, x1:x2].copy()
 
 
 def diff_heatmap_filename(case_id: str, amplification_factor: float = 4.0) -> str:
@@ -217,7 +206,12 @@ def run_vlm_post_check(
             "failing closed.",
             manifest.case_id,
         )
-        return replace(metrics, passed=False, vlm_post_check_passed=False)
+        return replace(
+            metrics,
+            passed=False,
+            status=VerificationStatus.FAIL,
+            vlm_post_check_passed=False,
+        )
 
     if defect_count == 1:
         repaired_view = extract_padded_roi(final_corrected_rgb, localization.target_bbox)
@@ -237,7 +231,13 @@ def run_vlm_post_check(
         LOGGER.info("VLM post-check passed for '%s': %s", manifest.case_id, vlm_reason)
     else:
         LOGGER.warning("VLM post-check failed for '%s': %s", manifest.case_id, vlm_reason)
-    return replace(metrics, passed=metrics.passed and vlm_ok, vlm_post_check_passed=vlm_ok)
+    final_passed = bool(metrics.passed and vlm_ok)
+    return replace(
+        metrics,
+        passed=final_passed,
+        status=VerificationStatus.PASS if final_passed else VerificationStatus.FAIL,
+        vlm_post_check_passed=vlm_ok,
+    )
 
 
 @dataclass(frozen=True)
@@ -274,7 +274,11 @@ class GarmentCorrectionPipeline:
     ) -> None:
         self._config = config
         self._masker = masker or AutoMasker(config.masking)
-        self._bridge = bridge or ComfyQwenBridge(config.comfyui, config.workflow_path)
+        self._bridge = bridge or ComfyQwenBridge(
+            config.comfyui,
+            config.workflow_path,
+            birefnet_workflow_path=config.resolved_birefnet_workflow_path,
+        )
         self._compositor = compositor or PixelLockCompositor()
         self._verifier = verifier or PixelLockVerifier(config.verification)
         inspector_wf = config.resolved_inspector_workflow_path
@@ -364,37 +368,26 @@ class GarmentCorrectionPipeline:
                 ),
             )
 
-        # Stage 1-3: Sequential Multi-Defect Localization, Diffusion Restoration & Pixel-Lock
-        restoration = execute_multi_defect_restoration(
+        # Stage 1-4: Sequential Restoration, Pixel-Lock, Verification & Optional Self-Refinement
+        restoration, metrics = run_self_refining_restoration(
             original_model_rgb=original_model_rgb,
             ref_rgb=reference_product_rgb,
-            base_manifest=manifest,
+            manifest=manifest,
             defects=defects,
             masker=self._masker,
             bridge=self._bridge,
             compositor=self._compositor,
+            verifier=self._verifier,
+            inspector=self._inspector,
+            active_server=active_server,
+            config=self._config,
             detection_prefix=detection_prefix,
-            logo_two_pass=self._config.logo_two_pass,
         )
         localization = restoration.localization
         restored_roi_rgb = restoration.restored_roi_rgb
         final_corrected_rgb = restoration.final_corrected_rgb
-        backend_used = restoration.backend_used
 
-        # Stage 4: Automated Verification Gate
-        metrics = self._verifier.verify(
-            case_id=manifest.case_id,
-            original_image=original_model_rgb,
-            final_image=final_corrected_rgb,
-            binary_mask=localization.binary_mask,
-            backend_used=backend_used,
-            detection_method=localization.detection_method,
-            reference_crop=extract_reference_detail_crop(
-                reference_product_rgb, localization.ref_detail_bbox
-            ),
-            defect_regions=restoration.defect_regions,
-        )
-        if self._config.verification.enable_vlm_post_check:
+        if not self._config.refinement.enabled and self._config.verification.enable_vlm_post_check:
             metrics = self._run_vlm_post_check(
                 metrics=metrics,
                 manifest=manifest,

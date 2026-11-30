@@ -232,7 +232,11 @@ def detect_custom_ui(
         raise PipelineError("Please upload both a Model Photo and a Product Reference.")
 
     cfg = config_override or ensure_environment_ready().config
-    active_bridge = bridge or ComfyQwenBridge(cfg.comfyui, cfg.workflow_path)
+    active_bridge = bridge or ComfyQwenBridge(
+        cfg.comfyui,
+        cfg.workflow_path,
+        birefnet_workflow_path=cfg.resolved_birefnet_workflow_path,
+    )
     vlm_result = _run_vlm_inspection_for_upload(
         model_img=model_rgb,
         ref_img=ref_rgb,
@@ -404,7 +408,11 @@ def run_custom_upload_ui(
         raise PipelineError("Please upload both a Model Photo and a Product Reference.")
 
     cfg = config_override or ensure_environment_ready().config
-    active_bridge = bridge or ComfyQwenBridge(cfg.comfyui, cfg.workflow_path)
+    active_bridge = bridge or ComfyQwenBridge(
+        cfg.comfyui,
+        cfg.workflow_path,
+        birefnet_workflow_path=cfg.resolved_birefnet_workflow_path,
+    )
     compositor = PixelLockCompositor()
     verifier = PixelLockVerifier(cfg.verification)
     amp_factor = cfg.verification.diff_amplification_factor

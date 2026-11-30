@@ -34,6 +34,7 @@ from src.models import (
     HeuristicConfig,
     NormalizedBox,
     ReferenceType,
+    VLMCriticVerdict,
 )
 from src.vlm_heuristics import (
     detect_micro_emblem_defect,
@@ -46,6 +47,7 @@ from src.vlm_heuristics import (
     tighten_target_graphic_box,
 )
 from src.vlm_parsing import (
+    CRITIC_DIAGNOSTIC_PROMPT,
     DEFAULT_INSPECTION_PROMPT,
     LOGO_REFERENCE_INSPECTION_PROMPT,
     POST_CHECK_PROMPT,
@@ -57,6 +59,7 @@ from src.vlm_parsing import (
     merge_overlapping_defects,
     normalize_edit_prompt,
     parse_box_1000,
+    parse_critic_verdict_json,
     parse_post_check_json,
     parse_reference_type_json,
     parse_single_defect_action,
@@ -367,15 +370,21 @@ class Qwen3VLInspector:
         """Parse Qwen3-VL semantic/OCR post-check JSON with strict fail-closed validation."""
         return parse_post_check_json(raw_text)
 
-    def verify_repaired_detail(
+    @staticmethod
+    def parse_critic_verdict_json(raw_text: str) -> VLMCriticVerdict:
+        """Parse structured Qwen3-VL critic verdict JSON with fail-closed validation."""
+        return parse_critic_verdict_json(raw_text)
+
+    def _run_post_pair_prompt(
         self,
+        *,
         repaired_rgb: NDArray[np.uint8],
         ref_rgb: NDArray[np.uint8],
-        target_detail: str,
+        prompt: str,
         case_id: str,
-        server_url: str | None = None,
-    ) -> tuple[bool, str]:
-        """Verify repaired garment detail semantically against reference using Qwen3-VL."""
+        server_url: str | None,
+        suffix: str,
+    ) -> str:
         if server_url is None:
             raise ComfyExecutionError(
                 f"Cannot run Qwen3-VL post-check for case '{case_id}': ComfyUI server is offline."
@@ -394,9 +403,46 @@ class Qwen3VLInspector:
         workflow = copy.deepcopy(self._workflow_template)
         workflow["1"]["inputs"]["image"] = m_name
         workflow["2"]["inputs"]["image"] = r_name
-        workflow["4"]["inputs"]["prompt"] = POST_CHECK_PROMPT.format(target_detail=target_detail)
-        raw_text = self._execute_vlm_workflow(server_url, workflow, f"{case_id}_post_check")
+        workflow["4"]["inputs"]["prompt"] = prompt
+        return self._execute_vlm_workflow(server_url, workflow, f"{case_id}_{suffix}")
+
+    def verify_repaired_detail(
+        self,
+        repaired_rgb: NDArray[np.uint8],
+        ref_rgb: NDArray[np.uint8],
+        target_detail: str,
+        case_id: str,
+        server_url: str | None = None,
+    ) -> tuple[bool, str]:
+        """Verify repaired garment detail semantically against reference using Qwen3-VL."""
+        raw_text = self._run_post_pair_prompt(
+            repaired_rgb=repaired_rgb,
+            ref_rgb=ref_rgb,
+            prompt=POST_CHECK_PROMPT.format(target_detail=target_detail),
+            case_id=case_id,
+            server_url=server_url,
+            suffix="post_check",
+        )
         return self.parse_post_check_json(raw_text)
+
+    def critique_repaired_detail(
+        self,
+        repaired_rgb: NDArray[np.uint8],
+        ref_rgb: NDArray[np.uint8],
+        target_detail: str,
+        case_id: str,
+        server_url: str | None = None,
+    ) -> VLMCriticVerdict:
+        """Run structured Qwen3-VL diagnostic critique to guide adaptive self-refinement."""
+        raw_text = self._run_post_pair_prompt(
+            repaired_rgb=repaired_rgb,
+            ref_rgb=ref_rgb,
+            prompt=CRITIC_DIAGNOSTIC_PROMPT.format(target_detail=target_detail),
+            case_id=case_id,
+            server_url=server_url,
+            suffix="critic",
+        )
+        return self.parse_critic_verdict_json(raw_text)
 
     @classmethod
     def parse_vlm_json_response(

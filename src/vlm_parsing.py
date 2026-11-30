@@ -7,7 +7,14 @@ import logging
 import re
 from typing import Any
 
-from src.models import DefectAction, DefectTarget, NormalizedBox, ReferenceType
+from src.models import (
+    CriticIssueType,
+    DefectAction,
+    DefectTarget,
+    NormalizedBox,
+    ReferenceType,
+    VLMCriticVerdict,
+)
 
 LOGGER = logging.getLogger("garment_fix.vlm_parsing")
 
@@ -63,6 +70,21 @@ POST_CHECK_PROMPT = (
     "un-erased remnants.\n"
     'Respond ONLY with valid JSON: {{"passed": true, "reason": "..."}} '
     'or {{"passed": false, "reason": "..."}}'
+)
+
+CRITIC_DIAGNOSTIC_PROMPT = (
+    "Compare Image 1 (repaired On-Model detail) and Image 2 (authentic Product Reference).\n"
+    "Target detail context: {target_detail}\n"
+    "Diagnose STRICTLY whether the repaired logo, typography, scale, colors, lighting, "
+    "and alignment in Image 1 match Image 2 without errors or un-erased remnants.\n"
+    "If defective, classify the primary failure into one of: "
+    '"typography", "scale", "remnant", "color_lighting", or "alignment", and write a short '
+    "actionable corrective_instruction for the next diffusion pass.\n"
+    "Respond ONLY with valid JSON:\n"
+    '{{"passed": true, "issue_type": "ok", "reason": "...", "corrective_instruction": ""}} '
+    "or "
+    '{{"passed": false, "issue_type": "typography|scale|remnant|color_lighting|alignment", '
+    '"reason": "...", "corrective_instruction": "..."}}'
 )
 
 REFERENCE_CLASSIFICATION_PROMPT = (
@@ -168,6 +190,66 @@ def parse_post_check_json(raw_text: str) -> tuple[bool, str]:
         "VLM semantic post-check passed." if passed_val else "VLM semantic post-check failed."
     )
     return passed_val, reason
+
+
+def parse_critic_verdict_json(raw_text: str) -> VLMCriticVerdict:
+    """Parse structured Qwen3-VL critic verdict JSON with strict fail-closed validation."""
+    match = re.search(r"\{.*\}", raw_text.strip(), flags=re.DOTALL)
+    if not match:
+        return VLMCriticVerdict(
+            passed=False,
+            issue_type=CriticIssueType.UNKNOWN,
+            reason="Malformed VLM critic response: missing JSON object.",
+        )
+    try:
+        data: Any = json.loads(match.group(0))
+    except json.JSONDecodeError as exc:
+        return VLMCriticVerdict(
+            passed=False,
+            issue_type=CriticIssueType.UNKNOWN,
+            reason=f"Malformed VLM critic JSON: {exc}",
+        )
+    if not isinstance(data, dict):
+        return VLMCriticVerdict(
+            passed=False,
+            issue_type=CriticIssueType.UNKNOWN,
+            reason="Malformed VLM critic JSON: expected object.",
+        )
+    passed_val = data.get("passed")
+    if not isinstance(passed_val, bool):
+        return VLMCriticVerdict(
+            passed=False,
+            issue_type=CriticIssueType.UNKNOWN,
+            reason="Malformed VLM critic JSON: 'passed' must be a boolean.",
+        )
+
+    raw_issue = str(data.get("issue_type", "")).strip().lower()
+    issue_type = CriticIssueType.OK if passed_val else CriticIssueType.UNKNOWN
+    for member in CriticIssueType:
+        if raw_issue == member.value:
+            issue_type = member
+            break
+    if passed_val:
+        issue_type = CriticIssueType.OK
+
+    raw_reason = data.get("reason")
+    reason = (
+        raw_reason.strip()
+        if isinstance(raw_reason, str)
+        else ("" if raw_reason is None else str(raw_reason).strip())
+    ) or ("VLM critic passed." if passed_val else "VLM critic failed.")
+    raw_corr = data.get("corrective_instruction")
+    corrective = (
+        raw_corr.strip()
+        if isinstance(raw_corr, str)
+        else ("" if raw_corr is None else str(raw_corr).strip())
+    )
+    return VLMCriticVerdict(
+        passed=passed_val,
+        issue_type=issue_type,
+        reason=reason,
+        corrective_instruction=corrective,
+    )
 
 
 def extract_raw_defect_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
