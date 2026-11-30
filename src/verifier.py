@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import cv2
 import numpy as np
 from numpy.typing import NDArray
 
 from src.models import (
+    DefectVerificationRegion,
     VerificationConfig,
     VerificationError,
     VerificationMetrics,
+    VerificationStatus,
 )
 
 
@@ -28,6 +32,7 @@ class PixelLockVerifier:
         backend_used: str = "unknown",
         detection_method: str = "unknown",
         reference_crop: NDArray[np.uint8] | None = None,
+        defect_regions: Sequence[DefectVerificationRegion] | None = None,
     ) -> VerificationMetrics:
         """Compute exact pixel-wise verification metrics outside and inside the mask."""
         self._validate_inputs(original_image, final_image, binary_mask)
@@ -65,23 +70,38 @@ class PixelLockVerifier:
         masked_diffs = pixel_max_channel_diff[masked_bool]
         masked_mean_abs_diff = float(np.mean(abs_diff[masked_bool]))
         masked_changed_count = int(np.count_nonzero(masked_diffs > 0))
-        masked_ref_sim = self._compute_masked_reference_similarity(
-            original_image=original_image,
-            final_image=final_image,
-            masked_bool=masked_bool,
-            reference_crop=reference_crop,
+
+        unmasked_ok = self._check_unmasked_ok(
+            unmasked_max_abs_diff, unmasked_changed_count, unmasked_ssim
         )
 
-        if self._config.strict_zero_outside_mask:
-            unmasked_ok = (
-                unmasked_max_abs_diff == 0 and unmasked_changed_count == 0 and unmasked_ssim == 1.0
+        if defect_regions:
+            min_sim = self._config.min_masked_similarity
+            per_defect_sims, per_defect_ok = self._verify_defect_regions(
+                case_id=case_id,
+                original_image=original_image,
+                final_image=final_image,
+                pixel_max_channel_diff=pixel_max_channel_diff,
+                defect_regions=defect_regions,
+                min_sim=min_sim,
             )
+            masked_ref_sim = min(per_defect_sims)
+            masked_ok = masked_changed_count > 0 and per_defect_ok
         else:
-            unmasked_ok = unmasked_max_abs_diff <= 2 and unmasked_ssim >= 0.995
+            masked_ref_sim = self.compute_masked_reference_similarity(
+                original_image=original_image,
+                final_image=final_image,
+                masked_bool=masked_bool,
+                reference_crop=reference_crop,
+            )
+            per_defect_sims = (masked_ref_sim,) if reference_crop is not None else ()
+            min_sim = self._config.min_masked_similarity if reference_crop is not None else 0.01
+            masked_ok = (
+                masked_changed_count > 0 and masked_ref_sim >= min_sim and masked_ref_sim > 0.0
+            )
 
-        min_sim = self._config.min_masked_similarity if reference_crop is not None else 0.01
-        masked_ok = masked_changed_count > 0 and masked_ref_sim >= min_sim and masked_ref_sim > 0.0
         passed = bool(unmasked_ok and masked_ok)
+        status = VerificationStatus.PASS if passed else VerificationStatus.FAIL
 
         return VerificationMetrics(
             case_id=case_id,
@@ -99,7 +119,107 @@ class PixelLockVerifier:
             backend_used=backend_used,
             detection_method=detection_method,
             masked_reference_similarity=masked_ref_sim,
+            per_defect_similarities=per_defect_sims,
+            status=status,
         )
+
+    def verify_no_defect(
+        self,
+        case_id: str,
+        original_image: NDArray[np.uint8],
+        final_image: NDArray[np.uint8],
+        *,
+        backend_used: str = "qwen3_vl_no_defect_short_circuit",
+        detection_method: str = "qwen3_vl_8b (no_defect)",
+    ) -> VerificationMetrics:
+        """Verify empirically that an untouched no-defect case preserves 100% of original RGB."""
+        self.validate_image_pair(original_image, final_image)
+        height, width = original_image.shape[:2]
+        total_pixels = int(height * width)
+        all_unmasked = np.ones((height, width), dtype=bool)
+
+        abs_diff = np.abs(original_image.astype(np.int16) - final_image.astype(np.int16))
+        pixel_max_channel_diff = np.max(abs_diff, axis=2)
+        unmasked_max_abs_diff = int(np.max(pixel_max_channel_diff))
+        unmasked_changed_count = int(np.count_nonzero(pixel_max_channel_diff > 0))
+        unmasked_changed_pct = (unmasked_changed_count / float(total_pixels)) * 100.0
+        unmasked_mse = float(np.mean(abs_diff.astype(np.float64) ** 2))
+        unmasked_psnr = (
+            100.0 if unmasked_mse == 0.0 else float(10.0 * np.log10((255.0**2) / unmasked_mse))
+        )
+        unmasked_ssim = self._compute_unmasked_ssim(original_image, final_image, all_unmasked)
+
+        unmasked_ok = self._check_unmasked_ok(
+            unmasked_max_abs_diff, unmasked_changed_count, unmasked_ssim
+        )
+        status = VerificationStatus.NO_DEFECT if unmasked_ok else VerificationStatus.FAIL
+        return VerificationMetrics(
+            case_id=case_id,
+            passed=bool(unmasked_ok),
+            unmasked_max_abs_diff=unmasked_max_abs_diff,
+            unmasked_changed_pixels_count=unmasked_changed_count,
+            unmasked_changed_pixels_pct=unmasked_changed_pct,
+            unmasked_psnr=unmasked_psnr,
+            unmasked_ssim=unmasked_ssim,
+            masked_mean_abs_diff=0.0,
+            masked_changed_pixels_count=0,
+            total_pixels=total_pixels,
+            unmasked_pixels=total_pixels,
+            masked_pixels=0,
+            backend_used=backend_used,
+            detection_method=detection_method,
+            masked_reference_similarity=None,
+            per_defect_similarities=(),
+            status=status,
+        )
+
+    def _check_unmasked_ok(
+        self, unmasked_max_abs_diff: int, unmasked_changed_count: int, unmasked_ssim: float
+    ) -> bool:
+        if self._config.strict_zero_outside_mask:
+            return (
+                unmasked_max_abs_diff == 0 and unmasked_changed_count == 0 and unmasked_ssim == 1.0
+            )
+        return unmasked_max_abs_diff <= 2 and unmasked_ssim >= 0.995
+
+    def _verify_defect_regions(
+        self,
+        *,
+        case_id: str,
+        original_image: NDArray[np.uint8],
+        final_image: NDArray[np.uint8],
+        pixel_max_channel_diff: NDArray[np.int16],
+        defect_regions: Sequence[DefectVerificationRegion],
+        min_sim: float,
+    ) -> tuple[tuple[float, ...], bool]:
+        """Evaluate every defect region individually so no defect failure is masked."""
+        height, width = original_image.shape[:2]
+        per_defect_sims: list[float] = []
+        all_regions_ok = True
+
+        for idx, region in enumerate(defect_regions, start=1):
+            if region.binary_mask.shape != (height, width):
+                raise VerificationError(
+                    f"Defect region #{idx} binary_mask shape {region.binary_mask.shape} "
+                    f"for case '{case_id}' does not match image {(height, width)}."
+                )
+            region_bool = region.binary_mask > 0
+            if int(np.count_nonzero(region_bool)) == 0:
+                raise VerificationError(
+                    f"Defect region #{idx} for case '{case_id}' has an empty binary_mask."
+                )
+            region_changed = int(np.count_nonzero(pixel_max_channel_diff[region_bool] > 0))
+            region_sim = self.compute_masked_reference_similarity(
+                original_image=original_image,
+                final_image=final_image,
+                masked_bool=region_bool,
+                reference_crop=region.reference_crop,
+            )
+            per_defect_sims.append(region_sim)
+            if not (region_changed > 0 and region_sim >= min_sim and region_sim > 0.0):
+                all_regions_ok = False
+
+        return tuple(per_defect_sims), all_regions_ok
 
     def build_diff_heatmap(
         self,
@@ -221,12 +341,16 @@ class PixelLockVerifier:
         # Add bottom verification banner summarizing pixel-lock status
         banner_h = 54
         banner = np.full((banner_h, grid.shape[1], 3), (15, 20, 28), dtype=np.uint8)
-        status_label = (
-            "PASS - UNMASKED PIXEL-LOCK VERIFIED"
-            if metrics.passed
-            else "FAIL - VERIFICATION GATE FAILED"
-        )
-        status_color = (40, 235, 130) if metrics.passed else (255, 75, 75)
+        resolved_status = metrics.resolved_status
+        if resolved_status == VerificationStatus.NO_DEFECT:
+            status_label = "NO_DEFECT - ORIGINAL UNTOUCHED (DIFFUSION SKIPPED)"
+            status_color = (70, 200, 255)
+        elif metrics.passed:
+            status_label = "PASS - UNMASKED PIXEL-LOCK VERIFIED"
+            status_color = (40, 235, 130)
+        else:
+            status_label = "FAIL - VERIFICATION GATE FAILED"
+            status_color = (255, 75, 75)
 
         summary_text = (
             f"[{metrics.case_id}] {status_label}   |   "
@@ -299,7 +423,7 @@ class PixelLockVerifier:
         return float(np.clip(np.mean(ssim_map[unmasked_bool]), -1.0, 1.0))
 
     @classmethod
-    def _compute_masked_reference_similarity(
+    def compute_masked_reference_similarity(
         cls,
         original_image: NDArray[np.uint8],
         final_image: NDArray[np.uint8],
@@ -326,7 +450,7 @@ class PixelLockVerifier:
         )
         if patch_ref.size == 0:
             return 0.0
-        pr_128 = cls._resize_adaptive(patch_ref, (128, 128))
+        pr_128 = cls.resize_adaptive(patch_ref, (128, 128))
 
         mask_u8 = masked_bool.astype(np.uint8) * 255
         num_labels, _, stats, _ = cv2.connectedComponentsWithStats(mask_u8)
@@ -350,7 +474,8 @@ class PixelLockVerifier:
         return float(np.clip(max(island_scores), 0.0, 1.0))
 
     @staticmethod
-    def _resize_adaptive(img: NDArray[np.uint8], size: tuple[int, int]) -> NDArray[np.float32]:
+    def resize_adaptive(img: NDArray[np.uint8], size: tuple[int, int]) -> NDArray[np.float32]:
+        """Resize RGB patch down with INTER_AREA or up with INTER_LINEAR."""
         interp = (
             cv2.INTER_AREA
             if img.shape[0] >= size[1] and img.shape[1] >= size[0]
@@ -359,7 +484,7 @@ class PixelLockVerifier:
         return np.asarray(cv2.resize(img, size, interpolation=interp), dtype=np.float32)
 
     @staticmethod
-    def _crop_salient_graphic(patch_u8: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    def crop_salient_graphic(patch_u8: NDArray[np.uint8]) -> NDArray[np.uint8]:
         """Trim uniform cloth margins so dilation padding matches tight reference crops."""
         pf = patch_u8.astype(np.float32)
         if pf.shape[0] < 8 or pf.shape[1] < 8:
@@ -424,7 +549,7 @@ class PixelLockVerifier:
         if float(np.mean(patch_final)) < 2.0 and float(np.mean(pr_full)) > 10.0:
             return 0.0
 
-        pf_full = cls._resize_adaptive(patch_final, (128, 128))
+        pf_full = cls.resize_adaptive(patch_final, (128, 128))
         color_diff = float(
             np.mean(np.abs(np.mean(pf_full, axis=(0, 1)) - np.mean(pr_full, axis=(0, 1))))
         )
@@ -451,8 +576,8 @@ class PixelLockVerifier:
         if float(np.std(pf_full)) < 1e-3 and color_diff > 45.0:
             return 0.0
 
-        cf = cls._resize_adaptive(cls._crop_salient_graphic(patch_final), (128, 128))
-        cr = cls._resize_adaptive(cls._crop_salient_graphic(patch_ref), (128, 128))
+        cf = cls.resize_adaptive(cls.crop_salient_graphic(patch_final), (128, 128))
+        cr = cls.resize_adaptive(cls.crop_salient_graphic(patch_ref), (128, 128))
         lf = np.asarray(cv2.cvtColor(cf, cv2.COLOR_RGB2GRAY), dtype=np.float32)
         lr = np.asarray(cv2.cvtColor(cr, cv2.COLOR_RGB2GRAY), dtype=np.float32)
         ssim_val = cls._compute_2d_patch_ssim(lf, lr)
@@ -462,11 +587,11 @@ class PixelLockVerifier:
         return float(np.clip(score, 0.0, 1.0))
 
     @staticmethod
-    def _validate_inputs(
+    def validate_image_pair(
         original_image: NDArray[np.uint8],
         final_image: NDArray[np.uint8],
-        binary_mask: NDArray[np.uint8],
     ) -> None:
+        """Validate that two images share identical 3-channel RGB dimensions."""
         if original_image.shape != final_image.shape:
             raise VerificationError(
                 f"Dimension mismatch: original_image={original_image.shape} "
@@ -474,6 +599,15 @@ class PixelLockVerifier:
             )
         if original_image.ndim != 3 or original_image.shape[2] != 3:
             raise VerificationError(f"Expected 3-channel RGB images, got {original_image.shape}.")
+
+    @classmethod
+    def _validate_inputs(
+        cls,
+        original_image: NDArray[np.uint8],
+        final_image: NDArray[np.uint8],
+        binary_mask: NDArray[np.uint8],
+    ) -> None:
+        cls.validate_image_pair(original_image, final_image)
         if binary_mask.shape != original_image.shape[:2]:
             raise VerificationError(
                 f"binary_mask shape {binary_mask.shape} "

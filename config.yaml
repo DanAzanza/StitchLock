@@ -24,3 +24,12 @@ verification:
   strict_zero_outside_mask: true
   min_masked_similarity: 0.15
   enable_vlm_post_check: false
+
+logo_two_pass:
+  erase_denoise: 1.0
+  harmonize_denoise: 0.48
+  erase_prompt: >-
+    Edit <image1>: Remove and erase the printed graphic/wordmark inside the
+    masked region completely, leaving clean seamless plain garment fabric matching
+    the surrounding cloth color, texture, folds, and lighting while keeping any
+    overlapping foreground hood, collar, or hair completely intact.

@@ -11,6 +11,13 @@ import numpy as np
 import yaml
 from numpy.typing import NDArray
 
+DEFAULT_LOGO_ERASE_PROMPT = (
+    "Edit <image1>: Remove and erase the printed graphic/wordmark inside the "
+    "masked region completely, leaving clean seamless plain garment fabric matching "
+    "the surrounding cloth color, texture, folds, and lighting while keeping any "
+    "overlapping foreground hood, collar, or hair completely intact."
+)
+
 
 class PipelineError(Exception):
     """Base domain exception for garment correction pipeline errors."""
@@ -44,6 +51,22 @@ class ReferenceType(StrEnum):
 
     GARMENT = "garment"
     LOGO = "logo"
+
+
+class DefectAction(StrEnum):
+    """Explicit operation type for a garment defect target."""
+
+    REPLACE = "replace"
+    ERASE = "erase"
+    INSERT = "insert"
+
+
+class VerificationStatus(StrEnum):
+    """Explicit outcome status reported by Stage 4 verification."""
+
+    PASS = "PASS"
+    FAIL = "FAIL"
+    NO_DEFECT = "NO_DEFECT"
 
 
 @dataclass(frozen=True)
@@ -106,11 +129,13 @@ class DefectTarget:
     model_target_box: NormalizedBox
     reference_detail_box: NormalizedBox
     edit_prompt: str
+    action: DefectAction = DefectAction.REPLACE
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize defect target using normalized coordinates for audit logs and UI."""
         return {
             "defect_summary": self.defect_summary,
+            "action": self.action.value,
             "model_target_box": [
                 round(self.model_target_box.x_min, 4),
                 round(self.model_target_box.y_min, 4),
@@ -141,6 +166,7 @@ class CaseManifest:
     model_target_box: NormalizedBox
     reference_detail_box: NormalizedBox
     reference_type: ReferenceType = ReferenceType.GARMENT
+    action: DefectAction | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +217,26 @@ class VerificationConfig:
 
 
 @dataclass(frozen=True)
+class LogoTwoPassConfig:
+    """Configuration for 2-pass standalone logo erase and surface harmonization."""
+
+    erase_denoise: float = 1.0
+    harmonize_denoise: float = 0.48
+    erase_prompt: str = DEFAULT_LOGO_ERASE_PROMPT
+
+
+@dataclass(frozen=True)
+class DefectVerificationRegion:
+    """Per-defect mask and reference crop used for multi-defect verification."""
+
+    defect_summary: str
+    binary_mask: NDArray[np.uint8]
+    target_bbox: PixelBBox
+    ref_detail_bbox: PixelBBox
+    reference_crop: NDArray[np.uint8]
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Root configuration object for the garment correction pipeline."""
 
@@ -202,6 +248,7 @@ class PipelineConfig:
     verification: VerificationConfig
     inspector_workflow_path: Path | None = None
     heuristics: HeuristicConfig = field(default_factory=HeuristicConfig)
+    logo_two_pass: LogoTwoPassConfig = field(default_factory=LogoTwoPassConfig)
 
     @property
     def resolved_inspector_workflow_path(self) -> Path:
@@ -246,14 +293,23 @@ class VerificationMetrics:
     masked_pixels: int
     backend_used: str
     detection_method: str
-    masked_reference_similarity: float = 1.0
+    masked_reference_similarity: float | None = 1.0
+    per_defect_similarities: tuple[float, ...] = ()
+    status: VerificationStatus | None = None
     vlm_post_check_passed: bool | None = None
+
+    @property
+    def resolved_status(self) -> VerificationStatus:
+        """Return explicit verification status, falling back to PASS/FAIL from `passed`."""
+        if self.status is not None:
+            return self.status
+        return VerificationStatus.PASS if self.passed else VerificationStatus.FAIL
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metrics to a JSON-compatible dictionary."""
         payload: dict[str, Any] = {
             "case_id": self.case_id,
-            "status": "PASS" if self.passed else "FAIL",
+            "status": self.resolved_status.value,
             "passed": self.passed,
             "unmasked_max_abs_diff": self.unmasked_max_abs_diff,
             "unmasked_changed_pixels_count": self.unmasked_changed_pixels_count,
@@ -267,8 +323,16 @@ class VerificationMetrics:
             "masked_pixels": self.masked_pixels,
             "backend_used": self.backend_used,
             "detection_method": self.detection_method,
-            "masked_reference_similarity": round(self.masked_reference_similarity, 4),
+            "masked_reference_similarity": (
+                round(self.masked_reference_similarity, 4)
+                if self.masked_reference_similarity is not None
+                else None
+            ),
         }
+        if self.per_defect_similarities:
+            payload["per_defect_similarities"] = [
+                round(score, 4) for score in self.per_defect_similarities
+            ]
         if self.vlm_post_check_passed is not None:
             payload["vlm_post_check_passed"] = self.vlm_post_check_passed
         return payload
@@ -299,6 +363,7 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
     comfy_raw = raw.get("comfyui", {})
     ver_raw = raw.get("verification", {})
     heur_raw = raw.get("heuristics", {})
+    logo_raw = raw.get("logo_two_pass", {})
 
     strategy = MaskingStrategy(mask_raw.get("strategy", MaskingStrategy.AUTO_VISION.value))
 
@@ -316,6 +381,20 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
         raise ConfigurationError(
             f"min_masked_similarity must be in [0.0, 1.0], got {min_masked_sim}."
         )
+
+    erase_denoise = float(logo_raw.get("erase_denoise", 1.0))
+    harmonize_denoise = float(logo_raw.get("harmonize_denoise", 0.48))
+    erase_prompt = str(logo_raw.get("erase_prompt", DEFAULT_LOGO_ERASE_PROMPT)).strip()
+    if not (0.0 < erase_denoise <= 1.0):
+        raise ConfigurationError(
+            f"logo_two_pass.erase_denoise must be in (0.0, 1.0], got {erase_denoise}."
+        )
+    if not (0.0 < harmonize_denoise <= 1.0):
+        raise ConfigurationError(
+            f"logo_two_pass.harmonize_denoise must be in (0.0, 1.0], got {harmonize_denoise}."
+        )
+    if not erase_prompt:
+        raise ConfigurationError("logo_two_pass.erase_prompt must be a non-empty string.")
 
     inspector_wf_raw = pipe_raw.get(
         "inspector_workflow_path", "workflows/qwen3_vl_inspector_api.json"
@@ -362,5 +441,10 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
             emblem_correlation_threshold=float(heur_raw.get("emblem_correlation_threshold", 0.75)),
             shift_y_threshold=float(heur_raw.get("shift_y_threshold", 0.25)),
             shift_x_threshold=float(heur_raw.get("shift_x_threshold", 0.22)),
+        ),
+        logo_two_pass=LogoTwoPassConfig(
+            erase_denoise=erase_denoise,
+            harmonize_denoise=harmonize_denoise,
+            erase_prompt=erase_prompt,
         ),
     )

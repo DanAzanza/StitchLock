@@ -33,7 +33,7 @@ def _configure_utf8_console() -> None:
 
 def _print_case_report(artifact: CaseExecutionArtifact, root_dir: Path) -> None:
     m = artifact.metrics
-    badge = "PASS" if m.passed else "FAIL"
+    badge = m.resolved_status.value
     print("-" * 86)
     print(f"[{badge}] Case: {artifact.manifest.title} ({m.case_id})")
     print(f"  Target Detail               : {artifact.manifest.target_detail}")
@@ -50,6 +50,12 @@ def _print_case_report(artifact: CaseExecutionArtifact, root_dir: Path) -> None:
         f"  masked_changed_pixels       : {m.masked_changed_pixels_count:,} px "
         f"(mean delta: {m.masked_mean_abs_diff:.2f})"
     )
+    if m.masked_reference_similarity is not None:
+        sim_detail = f"{m.masked_reference_similarity:.4f}"
+        if len(m.per_defect_similarities) > 1:
+            per_str = ", ".join(f"{s:.4f}" for s in m.per_defect_similarities)
+            sim_detail = f"{sim_detail} (min of [{per_str}])"
+        print(f"  masked_reference_similarity : {sim_detail}")
     print(f"  Corrected Output            : {artifact.corrected_image_path.relative_to(root_dir)}")
     print(f"  4-Panel Verification Report : {artifact.report_image_path.relative_to(root_dir)}")
 
