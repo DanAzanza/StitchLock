@@ -1,6 +1,6 @@
 # StitchLocker (`garment-fix-pipeline`)
 
-**Automated E-Commerce Garment Detail Correction Pipeline with Strict Unmasked RGB Pixel-Lock Verification**
+**ComfyUI-Native Garment Detail Repair & Agentic Self-Refining Pipeline with Pixel-Locked Compositing**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
 [![Latest Release](https://img.shields.io/github/v/release/DanAzanza/StitchLock?color=10b981)](https://github.com/DanAzanza/StitchLock/releases)
@@ -13,18 +13,20 @@
 
 ---
 
-## Executive Summary
+## What Makes StitchLocker Different
 
-When generating On-Model lookbook imagery from e-commerce product packshots, generative models frequently capture the pose, lighting, and garment drape well while hallucinating fine-grained brand details—producing misspelled typography (`"KROVX"` instead of `"KOVA"`), oversized or mutated emblems, or distorted embroidered patches.
+When generative fashion pipelines turn product packshots into On-Model lookbooks, they often nail pose and lighting while hallucinating fine brand details (`"KROVX"` instead of `"KOVA"`). Re-running full-frame diffusion blurs faces, skin texture, and studio grain through lossy VAE encode/decode cycles.
 
-Passing the entire image through another diffusion pass degrades skin texture, alters facial identity, and shifts background pixels due to lossy VAE encode/decode cycles.
+StitchLocker combines **ComfyUI-native vision & latent blending** with an **agentic VLM critic loop** and a **deterministic RGB pixel-lock firewall**:
 
-**StitchLocker (`garment-fix-pipeline`)** localizes and repairs defective garment details automatically:
-1. **Stage 0 — Defect Inspection & Grounding (`src/vlm_inspector.py`, `src/vlm_parsing.py`, `src/vlm_heuristics.py`)**: Runs `Qwen3-VL-8B` via ComfyUI (`TextGenerateV2`, 0 MB extra VRAM) to classify full-garment vs. standalone-logo references, verify defects (`has_defect`), localize separated defects with explicit `DefectAction` (`replace`, `erase`, `insert`), and refine boxes via CV heuristics.
-2. **Stage 1 — Full-Frame Masking & 2.5D Surface Warp (`src/auto_masker.py`, `src/surface_warp.py`)**: Builds resolution-relative, interior-feathered masks at native aspect ratio, aligns garment references per defect, or projects standalone logos onto curved cloth with fold displacement and relighting.
-3. **Stage 2 — Sequential & 2-Pass Restoration (`src/comfy_client.py`, `src/restoration.py`)**: Executes headless ComfyUI `Qwen-Image 2.1` edits per defect—or a configurable 2-pass **Erase -> 2.5D Pre-Composite -> Harmonize** loop (`logo_two_pass` in `config.yaml`) for standalone logos.
-4. **Stage 3 & 4 — Pixel-Lock Compositing & Multi-Defect Verification (`src/compositor.py`, `src/verifier.py`)**: Enforces a hard NumPy RGB lock outside the union mask (`unmasked_max_abs_diff == 0`, 2D Gaussian `unmasked_ssim == 1.0000`), scores **each** defect individually against its reference crop (`per_defect_similarities` & `masked_reference_similarity`), supports opt-in fail-closed VLM post-checks (`enable_vlm_post_check`), preserves ICC/RGBA metadata, and exports a 4-panel report.
-5. **Reproducible Evaluation & Ratchet (`src/evaluator.py`, `scripts/evaluate.py`)**: Computes offline before/after reference similarity deltas, normalized template NCC, and baseline regression checks across local or holdout output directories.
+1. **ComfyUI-Native Latent & Silhouette Pipeline (Zero Custom Nodes)**:
+   * **`DifferentialDiffusion` + `Qwen-Image 2.1` ([`workflows/qwen_2_1_edit_api.json`](workflows/qwen_2_1_edit_api.json))**: Drives spatially varying denoise schedules directly in latent space over interior-feathered masks (`TextEncodeQwenImage21` + `VAEEncode` + `SetLatentNoiseMask`).
+   * **Neural `BiRefNet` Garment Silhouette ([`workflows/birefnet_silhouette_api.json`](workflows/birefnet_silhouette_api.json))**: Extracts subject silhouettes via ComfyUI's built-in `LoadBackgroundRemovalModel` + `RemoveBackground` (`birefnet.safetensors`) for 2.5D curved surface projection on standalone logos.
+2. **Agentic `Qwen3-VL-8B` Critic & Self-Refining Retry Loop (0 MB Extra VRAM)**:
+   * Reuses ComfyUI's loaded `TextGenerateV2` checkpoint to inspect, localize, and classify defects (`DefectAction`: `replace`, `erase`, `insert`).
+   * With `--refine` (or `refinement.enabled: true`), a structured post-repair **VLM Critic** diagnoses failures (`typography`, `scale`, `remnant`, `color_lighting`, `alignment`) and adapts prompt, seed, and denoise across retries to pick the highest-scoring verified candidate.
+3. **2.5D Surface Warp, Pixel-Lock Firewall & Evaluation Ratchet**:
+   * Enforces **0.0000% alteration** outside the union mask (`unmasked_max_abs_diff == 0`, 2D Gaussian `unmasked_ssim == 1.0000`), scores every defect individually (`per_defect_similarities`), preserves ICC/RGBA metadata, and tracks offline deltas via `scripts/evaluate.py`.
 
 ---
 
@@ -120,8 +122,9 @@ StitchLocker/
 ├── docs/
 │   └── assets/                         # Artist Studio UI & verification showcase screenshots
 ├── workflows/
-│   ├── qwen3_vl_inspector_api.json     # ComfyUI API graph for Qwen3-VL-8B defect detection
-│   └── qwen_2_1_edit_api.json          # 14-node ComfyUI graph (ImageScaleToTotalPixels + TextEncodeQwenImage21 + SetLatentNoiseMask)
+│   ├── birefnet_silhouette_api.json    # ComfyUI Core graph (LoadBackgroundRemovalModel + RemoveBackground)
+│   ├── qwen3_vl_inspector_api.json     # ComfyUI API graph for Qwen3-VL-8B defect inspection & critic
+│   └── qwen_2_1_edit_api.json          # 15-node ComfyUI graph (DifferentialDiffusion + TextEncodeQwenImage21 + SetLatentNoiseMask)
 ├── scripts/
 │   ├── evaluate.py                     # Offline evaluation harness & baseline ratchet CLI
 │   ├── run_ci_locally.py               # Local CI Quality Gate runner (Ruff + Formatter + Pyright + Pytest)
@@ -230,8 +233,9 @@ pip install -e ".[ui,dev]"
 # 2. Generate synthetic sample test cases (or drop flat `<name>.png` + `<name>_reference.png` pairs into test_cases/)
 python setup_test_cases.py
 
-# 3. Execute zero-touch batch pipeline (requires live ComfyUI on :8000/:8188; fails fast if offline)
+# 3. Execute zero-touch batch pipeline (add --refine for agentic self-refining critic retries)
 python run_batch.py
+python run_batch.py --refine
 
 # 4. Evaluate saved outputs and check against an optional baseline ratchet
 python scripts/evaluate.py
