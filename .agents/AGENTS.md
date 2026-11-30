@@ -49,6 +49,13 @@
 
 ## 3. Universal Architecture & Design Principles
 * **Strict English Codebase**: Write all identifiers, declarations, interfaces, schema definitions, internal comments, and documentation strictly in English.
+* **Component-First & Platform-Native Development**:
+  * Leverage existing, maintained components over custom reimplementations in strict priority order:
+    1. **Native / First-Party Host Components** (e.g., official ComfyUI Core nodes, Blender built-in modifiers/Geometry Nodes, runtime standard libraries).
+    2. **Actively Maintained Ecosystem Libraries / Community Components** with broad adoption.
+    3. **Custom Code** *only* when we can achieve demonstrably higher accuracy, determinism, safety, or performance—or when no host primitive exists for the required invariant or orchestration.
+  * **Component Testing Boundary**: Never write unit tests to re-verify third-party or host-platform internals; focus automated tests on workflow/API contracts, compositions, invariants, failure boundaries, and end-to-end outcomes.
+  * **Technical Storytelling in Creative-Tech / ML Docs**: Lead `README.md` and portfolio documentation with the concrete domain problem, core ML/component mechanism, and visual results before detailing engineering infrastructure and CI mechanics.
 * **Pragmatic Design Over Dogmatism (KISS & YAGNI)**:
   * Prioritize clean separation and readability over rigid adherence to theoretical design patterns.
   * Avoid speculative abstractions, premature factories, or complex inheritance hierarchies for hypothetical future requirements.

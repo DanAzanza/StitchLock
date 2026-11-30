@@ -48,3 +48,13 @@
 - **ViT Token Grid (`28x28 px`) & `8x` VAE Latent Bottleneck on Small Details**:
   - At `1024x1024` full-frame scale (`ImageScaleToTotalPixels` at `1.0 MP`), `Qwen3-VL-8B`'s merged ViT patch grid (`28x28 px` per visual token) compresses a `~25–35 px` chest emblem into a single visual token, and `Qwen-Image 2.1`'s `8x` VAE downsampling reduces it to `~3x4` latent cells (with `VAEDecode` still introducing slight reconstruction drift of `2–18` RGB levels across `16x` block boundaries).
   - Resolving fine internal cutouts or `6 px`-tall typography requires cropping a local sub-region (`256x256`) around the target before `ImageScaleToTotalPixels (1.0 MP)` (`4x` effective latent supersampling) and compositing the decoded result back into the original frame outside ComfyUI.
+
+---
+
+## 4. Built-in ComfyUI Core Vision & Diffusion Nodes (`comfy_extras`)
+- **`DifferentialDiffusion` (`comfy_extras/nodes_differential_diffusion.py`)**:
+  - Built-in Core node requiring zero extra VRAM. Wraps the UNET model (`"3" -> "15" -> KSampler "7"`) with `set_model_denoise_mask_function` so soft interior-feathered masks drive spatially varying denoise schedules directly in latent space.
+- **`LoadBackgroundRemovalModel` + `RemoveBackground` (`comfy_extras/nodes_bg_removal.py`)**:
+  - Built-in Core nodes backed locally by `ComfyUI-Shared/models/background_removal/birefnet.safetensors`. Returns an `IO.Mask` converted to RGB via `MaskToImage` + `SaveImage` (`workflows/birefnet_silhouette_api.json`), replacing brittle 4-corner color distance heuristics during standalone logo surface projection when ComfyUI is live.
+- **Capability-Probed Optional Core Nodes (`GET /object_info`)**:
+  - `LoadDA3Model` / `DA3Inference` (`nodes_depth_anything_3.py`) and `SAM3_Detect` (`nodes_sam3.py`) exist in `comfy_extras`, though their checkpoint weights are not installed by default on this machine. Always probe `/object_info` before relying on optional nodes or models.
