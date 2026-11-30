@@ -90,8 +90,9 @@ class _StubComfyBridge(ComfyQwenBridge):
         case_id: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> tuple[NDArray[np.uint8], str]:
-        _ = (prompt, case_id, denoise_override)
+        _ = (prompt, case_id, denoise_override, seed_override)
         self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
         self.restore_calls += 1
         return cropped_product_ref.copy(), "comfyui_qwen_2_1 (stub)"
@@ -362,8 +363,9 @@ def test_multi_defect_sequential_loop_pipeline_and_ui(
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[NDArray[np.uint8], str]:
-            _ = (cropped_product_ref, cropped_mask_greyscale, denoise_override)
+            _ = (cropped_product_ref, cropped_mask_greyscale, denoise_override, seed_override)
             recorded_calls.append((case_id, prompt))
             edited = cropped_model_roi.copy()
             color = (
@@ -764,8 +766,9 @@ def test_logo_two_pass_surface_precomposite_and_pixel_lock() -> None:
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[NDArray[np.uint8], str]:
-            _ = prompt
+            _ = (prompt, seed_override)
             self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
             self.calls.append((case_id, denoise_override, cropped_model_roi.copy()))
             self.restore_calls += 1
@@ -843,7 +846,9 @@ def test_explicit_defect_action_and_custom_logo_two_pass_config() -> None:
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[NDArray[np.uint8], str]:
+            _ = seed_override
             self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
             self.calls.append((case_id, denoise_override, prompt))
             return cropped_model_roi.copy(), "comfyui_qwen_2_1 (action_stub)"
@@ -990,8 +995,9 @@ def test_multi_defect_pipeline_fails_when_one_defect_fails(tmp_path: Path) -> No
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[NDArray[np.uint8], str]:
-            _ = (cropped_mask_greyscale, prompt, denoise_override)
+            _ = (cropped_mask_greyscale, prompt, denoise_override, seed_override)
             self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
             if case_id.endswith("_d1"):
                 # Defect 1 still wrong (only slight intensity shift so changed_pixels > 0)
@@ -1032,8 +1038,9 @@ def test_non_vlm_fallback_preserves_inferred_erase_action(tmp_path: Path) -> Non
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[NDArray[np.uint8], str]:
-            _ = (cropped_product_ref, prompt, case_id, denoise_override)
+            _ = (cropped_product_ref, prompt, case_id, denoise_override, seed_override)
             self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
             self.roi_shapes.append(cropped_model_roi.shape[:2])
             edited = cropped_model_roi.copy()
@@ -1087,3 +1094,195 @@ def test_non_vlm_fallback_preserves_inferred_erase_action(tmp_path: Path) -> Non
         bridge=ui_bridge,
     )
     assert ui_bridge.roi_shapes == [(1024, 1024)]
+
+
+def test_agentic_self_refining_retry_loop_succeeds_and_fails_closed(tmp_path: Path) -> None:
+    """Verify Qwen3-VL critic triggers adaptive prompt/seed/denoise retries and fails closed."""
+    import cv2
+    from src.models import CriticIssueType, RefinementConfig, VLMCriticVerdict
+
+    base_cfg = load_pipeline_config(ROOT_DIR / "config.yaml", base_dir=ROOT_DIR)
+    tc_dir = tmp_path / "test_cases"
+    tc_dir.mkdir()
+
+    orig = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(orig, "KROVX", (56, 138), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (245, 245, 245), 3)
+    ref = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(ref, "KOVA", (56, 138), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (245, 245, 245), 3)
+
+    Image.fromarray(orig).save(tc_dir / "refine_case.png")
+    Image.fromarray(ref).save(tc_dir / "refine_case_reference.png")
+
+    defect = DefectTarget(
+        defect_summary="Chest typo",
+        model_target_box=NormalizedBox(0.18, 0.35, 0.82, 0.62),
+        reference_detail_box=NormalizedBox(0.18, 0.35, 0.82, 0.62),
+        edit_prompt="Edit <image1>: Replace KROVX with KOVA from <image2>.",
+    )
+    insp_res = VLMInspectionResult(
+        has_defect=True,
+        defect_summary="Chest typo",
+        model_target_box=defect.model_target_box,
+        reference_detail_box=defect.reference_detail_box,
+        edit_prompt=defect.edit_prompt,
+        inspector_source="qwen3_vl_8b (mock)",
+        defects=(defect,),
+    )
+
+    class _RefiningInspector:
+        def __init__(self, verdicts: list[VLMCriticVerdict]) -> None:
+            self._verdicts = list(verdicts)
+            self.critic_calls = 0
+
+        def inspect_garment_pair(self, *_a: object, **_kw: object) -> VLMInspectionResult:
+            return insp_res
+
+        def critique_repaired_detail(self, **_kw: object) -> VLMCriticVerdict:
+            idx = min(self.critic_calls, len(self._verdicts) - 1)
+            self.critic_calls += 1
+            return self._verdicts[idx]
+
+    class _RefiningBridge(ComfyQwenBridge):
+        def __init__(self, config: ComfyConfig, workflow_path: Path) -> None:
+            super().__init__(config, workflow_path)
+            self.attempts: list[tuple[str, int | None, float | None]] = []
+
+        def _probe_live_server(self) -> str:
+            return "http://127.0.0.1:8000"
+
+        def restore_detail_roi(
+            self,
+            cropped_model_roi: NDArray[np.uint8],
+            cropped_product_ref: NDArray[np.uint8],
+            cropped_mask_greyscale: NDArray[np.uint8],
+            prompt: str,
+            case_id: str,
+            *,
+            denoise_override: float | None = None,
+            seed_override: int | None = None,
+        ) -> tuple[NDArray[np.uint8], str]:
+            _ = (cropped_mask_greyscale, case_id)
+            self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
+            self.attempts.append((prompt, seed_override, denoise_override))
+            if len(self.attempts) == 1:
+                # Attempt 1 still slightly misspelled
+                bad = np.clip(cropped_model_roi.astype(np.int16) + 4, 0, 255).astype(np.uint8)
+                return bad, "comfyui_qwen_2_1 (refine_stub)"
+            return cropped_product_ref.copy(), "comfyui_qwen_2_1 (refine_stub)"
+
+    refine_cfg = replace(
+        base_cfg,
+        test_cases_dir=tc_dir,
+        outputs_dir=tmp_path / "outputs",
+        verification=replace(base_cfg.verification, min_masked_similarity=0.55),
+        refinement=RefinementConfig(
+            enabled=True, max_retries=2, seed_stride=500, typography_denoise=0.92
+        ),
+    )
+
+    # Positive: Attempt 1 fails critic -> Attempt 2 adapts prompt & seed and passes
+    pass_inspector = _RefiningInspector(
+        [
+            VLMCriticVerdict(
+                passed=False,
+                issue_type=CriticIssueType.TYPOGRAPHY,
+                reason="Letter R remains",
+                corrective_instruction="Render exact letters KOVA",
+            ),
+            VLMCriticVerdict(passed=True, issue_type=CriticIssueType.OK, reason="Exact KOVA"),
+        ]
+    )
+    pass_bridge = _RefiningBridge(refine_cfg.comfyui, refine_cfg.workflow_path)
+    pass_art = GarmentCorrectionPipeline(
+        refine_cfg,
+        inspector=pass_inspector,  # type: ignore[arg-type]
+        bridge=pass_bridge,
+    ).run_case(tc_dir / "refine_case.png")
+
+    assert pass_art.metrics.passed is True
+    assert pass_art.metrics.vlm_post_check_passed is True
+    assert len(pass_art.metrics.refinement_history) == 2
+    assert pass_art.metrics.refinement_history[0].critic_passed is False
+    assert pass_art.metrics.refinement_history[1].critic_passed is True
+    assert pass_bridge.attempts[1][1] == refine_cfg.comfyui.seed + 500
+    assert pass_bridge.attempts[1][2] == pytest.approx(0.92)
+    assert "CRITICAL FIX: Render exact letters KOVA" in pass_bridge.attempts[1][0]
+
+    # Negative: All retries fail critic -> fails closed while preserving highest-similarity output
+    fail_inspector = _RefiningInspector(
+        [
+            VLMCriticVerdict(
+                passed=False,
+                issue_type=CriticIssueType.COLOR_LIGHTING,
+                reason="Too bright",
+                corrective_instruction="Match dark navy weave",
+            )
+        ]
+    )
+    fail_bridge = _RefiningBridge(refine_cfg.comfyui, refine_cfg.workflow_path)
+    fail_art = GarmentCorrectionPipeline(
+        refine_cfg,
+        inspector=fail_inspector,  # type: ignore[arg-type]
+        bridge=fail_bridge,
+    ).run_case(tc_dir / "refine_case.png")
+
+    assert fail_art.metrics.passed is False
+    assert fail_art.metrics.resolved_status == VerificationStatus.FAIL
+    assert fail_art.metrics.to_dict()["status"] == "FAIL"
+    assert fail_art.metrics.vlm_post_check_passed is False
+    assert len(fail_art.metrics.refinement_history) == 3
+    assert fail_bridge.attempts[1][2] == pytest.approx(0.65)
+    assert fail_art.metrics.masked_reference_similarity is not None
+    assert fail_art.metrics.masked_reference_similarity >= 0.85
+
+    # Boundary: max_retries=0 runs exactly 1 attempt + critic with 0 retries
+    zero_retry_cfg = replace(
+        refine_cfg,
+        refinement=RefinementConfig(enabled=True, max_retries=0),
+    )
+    zero_bridge = _RefiningBridge(zero_retry_cfg.comfyui, zero_retry_cfg.workflow_path)
+    zero_art = GarmentCorrectionPipeline(
+        zero_retry_cfg,
+        inspector=_RefiningInspector(
+            [
+                VLMCriticVerdict(
+                    passed=False,
+                    issue_type=CriticIssueType.TYPOGRAPHY,
+                    reason="Mismatch",
+                )
+            ]
+        ),  # type: ignore[arg-type]
+        bridge=zero_bridge,
+    ).run_case(tc_dir / "refine_case.png")
+    assert zero_art.metrics.passed is False
+    assert zero_art.metrics.resolved_status == VerificationStatus.FAIL
+    assert len(zero_art.metrics.refinement_history) == 1
+    assert len(zero_bridge.attempts) == 1
+
+    # Negative: inspector=None with refinement.enabled=True fails closed with FAIL status
+    offline_insp_cfg = replace(
+        zero_retry_cfg,
+        inspector_workflow_path=tmp_path / "missing_inspector.json",
+        masking=replace(zero_retry_cfg.masking, strategy=MaskingStrategy.MANIFEST_ROI),
+    )
+    (tc_dir / "refine_case.json").write_text(
+        json.dumps(
+            {
+                "model_target_box": [0.18, 0.35, 0.82, 0.62],
+                "reference_detail_box": [0.18, 0.35, 0.82, 0.62],
+                "prompt": "Edit <image1>: Replace KROVX with KOVA from <image2>.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    offline_bridge = _RefiningBridge(offline_insp_cfg.comfyui, offline_insp_cfg.workflow_path)
+    offline_art = GarmentCorrectionPipeline(
+        offline_insp_cfg,
+        inspector=None,
+        bridge=offline_bridge,
+    ).run_case(tc_dir / "refine_case.png")
+    assert offline_art.metrics.passed is False
+    assert offline_art.metrics.resolved_status == VerificationStatus.FAIL
+    assert offline_art.metrics.to_dict()["status"] == "FAIL"
+    assert offline_art.metrics.vlm_post_check_passed is False
+    assert len(offline_art.metrics.refinement_history) == 1

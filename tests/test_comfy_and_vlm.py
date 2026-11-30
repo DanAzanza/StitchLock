@@ -878,3 +878,169 @@ def test_vlm_defect_action_inference_and_explicit_override() -> None:
     parsed = Qwen3VLInspector.parse_vlm_json_response(raw, model_rgb, ref_rgb)
     assert parsed.resolved_defects[0].action == DefectAction.REPLACE
     assert parsed.to_dict()["defects"][0]["action"] == "replace"
+
+
+def test_differential_diffusion_birefnet_capabilities_and_critic_parser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify DifferentialDiffusion wiring, BiRefNet payload/fallback, capabilities, and critic."""
+    from src.comfy_client import probe_server_capabilities
+    from src.models import ComfyCapabilities, CriticIssueType
+
+    workflow_path = ROOT_DIR / "workflows" / "qwen_2_1_edit_api.json"
+    biref_path = ROOT_DIR / "workflows" / "birefnet_silhouette_api.json"
+
+    # DifferentialDiffusion strength > 0 keeps node "15" wired into KSampler "7"
+    bridge = ComfyQwenBridge(
+        ComfyConfig(
+            differential_diffusion_strength=0.82,
+            birefnet_model_name="birefnet.safetensors",
+        ),
+        workflow_path,
+        birefnet_workflow_path=biref_path,
+    )
+    payload = bridge.build_workflow_payload(
+        "m.png", "r.png", "mask.png", "Prompt", "out", seed_override=2042
+    )
+    assert payload["15"]["class_type"] == "DifferentialDiffusion"
+    assert payload["15"]["inputs"]["strength"] == pytest.approx(0.82)
+    assert payload["7"]["inputs"]["model"] == ["15", 0]
+    assert payload["7"]["inputs"]["seed"] == 2042
+
+    # strength == 0.0 strips DifferentialDiffusion and wires KSampler directly to UNET "3"
+    bypass_bridge = ComfyQwenBridge(
+        ComfyConfig(differential_diffusion_strength=0.0),
+        workflow_path,
+        birefnet_workflow_path=biref_path,
+    )
+    bypass_payload = bypass_bridge.build_workflow_payload("m.png", "r.png", "mask.png", "P", "out")
+    assert "15" not in bypass_payload
+    assert bypass_payload["7"]["inputs"]["model"] == ["3", 0]
+
+    # BiRefNet payload injection & offline fallback returns None gracefully
+    biref_payload = bridge.build_birefnet_payload("in.png", "mask_out")
+    assert biref_payload["1"]["inputs"]["image"] == "in.png"
+    assert biref_payload["2"]["inputs"]["bg_removal_name"] == "birefnet.safetensors"
+    assert biref_payload["3"]["class_type"] == "RemoveBackground"
+    assert biref_payload["5"]["inputs"]["filename_prefix"] == "mask_out"
+    offline_img = np.zeros((64, 64, 3), dtype=np.uint8)
+    assert bridge.extract_subject_silhouette(offline_img, "offline") is None
+
+    # Capability probing handles both online /object_info and transport failure
+    class _FakeResp:
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._data
+
+    monkeypatch.setattr(
+        "src.comfy_client.requests.get",
+        lambda *_a, **_kw: _FakeResp(
+            {
+                "DifferentialDiffusion": {},
+                "LoadBackgroundRemovalModel": {
+                    "input": {"required": {"bg_removal_name": [["birefnet.safetensors"]]}}
+                },
+                "RemoveBackground": {},
+            }
+        ),
+    )
+    caps = probe_server_capabilities("http://127.0.0.1:8000")
+    assert caps == ComfyCapabilities(
+        has_differential_diffusion=True,
+        has_birefnet=True,
+        has_depth_anything_3=False,
+        has_sam3=False,
+    )
+
+    monkeypatch.setattr(
+        "src.comfy_client.requests.get",
+        lambda *_a, **_kw: (_ for _ in ()).throw(requests.ConnectionError("offline")),
+    )
+    assert probe_server_capabilities("http://127.0.0.1:8000") == ComfyCapabilities()
+
+    # Critic verdict JSON parsing (valid failure, valid pass, and fail-closed malformed inputs)
+    fail_verdict = Qwen3VLInspector.parse_critic_verdict_json(
+        '{"passed": false, "issue_type": "typography", "reason": "Letter A missing", '
+        '"corrective_instruction": "Spell KOVA crisply"}'
+    )
+    assert fail_verdict.passed is False
+    assert fail_verdict.issue_type == CriticIssueType.TYPOGRAPHY
+    assert "KOVA" in fail_verdict.corrective_instruction
+
+    pass_verdict = Qwen3VLInspector.parse_critic_verdict_json(
+        '{"passed": true, "issue_type": "ok", "reason": "Exact match"}'
+    )
+    assert pass_verdict.passed is True
+    assert pass_verdict.issue_type == CriticIssueType.OK
+
+    for bad_critic in ["not json", "{bad}", '["list"]', '{"passed": "yes"}']:
+        bad_v = Qwen3VLInspector.parse_critic_verdict_json(bad_critic)
+        assert bad_v.passed is False
+        assert bad_v.issue_type == CriticIssueType.UNKNOWN
+
+    # JSON null in reason / corrective_instruction never coerces to literal "None"
+    null_verdict = Qwen3VLInspector.parse_critic_verdict_json(
+        '{"passed": false, "issue_type": "scale", "reason": null, "corrective_instruction": null}'
+    )
+    assert null_verdict.passed is False
+    assert null_verdict.reason == "VLM critic failed."
+    assert null_verdict.corrective_instruction == ""
+
+    # Capability probing negatives: empty bg_removal_name choices, null input, non-dict payload
+    monkeypatch.setattr(
+        "src.comfy_client.requests.get",
+        lambda *_a, **_kw: _FakeResp(
+            {
+                "LoadBackgroundRemovalModel": {"input": {"required": {"bg_removal_name": [[]]}}},
+                "RemoveBackground": {"input": None},
+            }
+        ),
+    )
+    empty_caps = probe_server_capabilities("http://127.0.0.1:8000")
+    assert empty_caps.has_birefnet is False
+
+    monkeypatch.setattr(
+        "src.comfy_client.requests.get",
+        lambda *_a, **_kw: _FakeResp(["not-a-dict"]),  # type: ignore[arg-type]
+    )
+    assert probe_server_capabilities("http://127.0.0.1:8000") == ComfyCapabilities()
+
+    # BiRefNet online fallback paths & missing workflow template error
+    monkeypatch.setattr(
+        "src.comfy_client.probe_server_capabilities",
+        lambda *_a, **_kw: ComfyCapabilities(has_birefnet=False),
+    )
+    assert (
+        bridge.extract_subject_silhouette(
+            offline_img, "no_biref", server_url="http://127.0.0.1:8000"
+        )
+        is None
+    )
+
+    monkeypatch.setattr(
+        "src.comfy_client.probe_server_capabilities",
+        lambda *_a, **_kw: ComfyCapabilities(has_birefnet=True),
+    )
+    monkeypatch.setattr(
+        "src.comfy_client.upload_png_bytes",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ComfyExecutionError("upload failed")),
+    )
+    assert (
+        bridge.extract_subject_silhouette(
+            offline_img, "biref_err", server_url="http://127.0.0.1:8000"
+        )
+        is None
+    )
+
+    missing_biref_bridge = ComfyQwenBridge(
+        ComfyConfig(),
+        workflow_path,
+        birefnet_workflow_path=Path("nonexistent_birefnet.json"),
+    )
+    with pytest.raises(ComfyExecutionError, match="BiRefNet workflow template not found"):
+        missing_biref_bridge.build_birefnet_payload("in.png", "out")

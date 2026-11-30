@@ -108,6 +108,7 @@ def test_collect_distribution_files_from_real_repo() -> None:
         "src/packaging.py",
         "scripts/package_release.py",
         "scripts/run_ci_locally.py",
+        "workflows/birefnet_silhouette_api.json",
         "workflows/qwen_2_1_edit_api.json",
         "workflows/qwen3_vl_inspector_api.json",
         "test_cases/kova_zip_jacket.png",

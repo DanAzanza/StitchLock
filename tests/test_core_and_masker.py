@@ -332,8 +332,16 @@ def test_rgba_alpha_and_icc_profile_preservation_roundtrip(tmp_path: Path) -> No
             case_id: str,
             *,
             denoise_override: float | None = None,
+            seed_override: int | None = None,
         ) -> tuple[np.ndarray, str]:
-            _ = (cropped_model_roi, cropped_mask_greyscale, prompt, case_id, denoise_override)
+            _ = (
+                cropped_model_roi,
+                cropped_mask_greyscale,
+                prompt,
+                case_id,
+                denoise_override,
+                seed_override,
+            )
             return cropped_product_ref.copy(), "stub_bridge"
 
     pipeline = GarmentCorrectionPipeline(
@@ -687,3 +695,52 @@ def test_logo_two_pass_config_validation_and_manifest_action_precedence(tmp_path
         ),
     )
     assert erase_loc.context_bbox == PixelBBox(0, 0, 1024, 1024)
+
+
+def test_birefnet_subject_mask_overrides_noisy_bg_and_refinement_config_bounds(
+    tmp_path: Path,
+) -> None:
+    """Verify neural subject_mask beats noisy corner backgrounds and RefinementConfig validates."""
+    import yaml
+
+    # Textured noisy background where 4-corner color heuristic fails, but subject_mask is crisp
+    rng = np.random.default_rng(17)
+    noisy_model = rng.integers(20, 220, size=(320, 320, 3), dtype=np.uint8)
+    noisy_model[50:300, 120:280] = (18, 20, 24)  # Garment shifted right: x=120..280
+
+    subject_mask = np.zeros((320, 320), dtype=np.uint8)
+    subject_mask[50:300, 120:280] = 255
+
+    # Target at x=125..175 is near the left edge of garment (120..280) -> negative skew
+    bbox = PixelBBox(125, 130, 175, 180)
+    skew_with_birefnet = AutoMasker.estimate_garment_perspective_skew(
+        noisy_model, bbox, subject_mask=subject_mask
+    )
+    assert skew_with_birefnet < -0.10
+
+    logo_ref = np.zeros((160, 160, 3), dtype=np.uint8)
+    logo_ref[40:120, 20:140] = (245, 195, 55)
+    precomp = AutoMasker.build_perspective_logo_precomposite(
+        clean_model_rgb=noisy_model,
+        ref_rgb=logo_ref,
+        target_bbox=bbox,
+        ref_detail_bbox=PixelBBox(20, 40, 140, 120),
+        perspective_skew=skew_with_birefnet,
+        subject_mask=subject_mask,
+    )
+    assert int(np.count_nonzero((precomp[..., 0] > 180) & (precomp[..., 2] < 100))) > 50
+
+    # Invalid differential_diffusion_strength or refinement config raises ConfigurationError
+    base_yaml = yaml.safe_load((ROOT_DIR / "config.yaml").read_text(encoding="utf-8"))
+    for mutator, match in [
+        (lambda d: d["comfyui"].update({"differential_diffusion_strength": 1.5}), "differential"),
+        (lambda d: d.setdefault("refinement", {}).update({"max_retries": 9}), "max_retries"),
+        (lambda d: d.setdefault("refinement", {}).update({"seed_stride": 0}), "seed_stride"),
+        (lambda d: d.setdefault("refinement", {}).update({"lighting_denoise": 0.0}), "lighting"),
+    ]:
+        bad_data = yaml.safe_load(yaml.safe_dump(base_yaml))
+        mutator(bad_data)
+        bad_cfg = tmp_path / "bad_ref.yaml"
+        bad_cfg.write_text(yaml.safe_dump(bad_data), encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=match):
+            load_pipeline_config(bad_cfg, base_dir=ROOT_DIR)

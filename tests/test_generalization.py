@@ -109,8 +109,9 @@ class _HoldoutBridge(ComfyQwenBridge):
         case_id: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> tuple[NDArray[np.uint8], str]:
-        _ = denoise_override
+        _ = (denoise_override, seed_override)
         self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
         self.calls.append(
             (case_id, (cropped_model_roi.shape[0], cropped_model_roi.shape[1]), prompt)

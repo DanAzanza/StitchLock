@@ -220,8 +220,9 @@ class _StubPostCheckBridge(ComfyQwenBridge):
         case_id: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> tuple[NDArray[np.uint8], str]:
-        _ = (prompt, case_id, denoise_override)
+        _ = (prompt, case_id, denoise_override, seed_override)
         self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
         return cropped_product_ref.copy(), "comfyui_qwen_2_1 (post_check_stub)"
 
