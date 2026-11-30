@@ -22,7 +22,9 @@ from src.models import (
     ComfyConfig,
     ComfyExecutionError,
     ConfigurationError,
+    DefectAction,
     DefectTarget,
+    LogoTwoPassConfig,
     MaskingConfig,
     MaskingStrategy,
     NormalizedBox,
@@ -32,6 +34,7 @@ from src.models import (
     ReferenceType,
     VerificationConfig,
     VerificationError,
+    VerificationStatus,
     load_pipeline_config,
 )
 from src.pipeline import GarmentCorrectionPipeline, execute_multi_defect_restoration
@@ -180,6 +183,7 @@ def test_verifier_rejects_collapsed_masked_edit_and_low_similarity() -> None:
     low_sim_metrics = strict_sim_verifier.verify(
         "wrong_color", orig, wrong_edit, binary_mask, reference_crop=ref_crop
     )
+    assert low_sim_metrics.masked_reference_similarity is not None
     assert low_sim_metrics.masked_reference_similarity < 0.75
     assert low_sim_metrics.passed is False
 
@@ -192,6 +196,7 @@ def test_verifier_rejects_collapsed_masked_edit_and_low_similarity() -> None:
     erase_metrics = verifier.verify(
         "clean_erase", erase_orig, erased_final, binary_mask, reference_crop=plain_ref_crop
     )
+    assert erase_metrics.masked_reference_similarity is not None
     assert erase_metrics.masked_reference_similarity >= 0.99
     assert erase_metrics.passed is True
 
@@ -223,6 +228,7 @@ def test_end_to_end_batch_pipeline_both_cases(tmp_path: Path) -> None:
         assert artifact.metrics.unmasked_changed_pixels_count == 0
         assert artifact.metrics.unmasked_ssim == 1.0
         assert artifact.metrics.masked_changed_pixels_count > 100
+        assert artifact.metrics.masked_reference_similarity is not None
         assert artifact.metrics.masked_reference_similarity >= 0.15
         assert (
             artifact.corrected_image_path
@@ -263,6 +269,9 @@ def test_vlm_no_defect_short_circuits_diffusion_and_preserves_pixels(tmp_path: P
 
     assert stub_bridge.restore_calls == 0
     assert artifact.metrics.passed is True
+    assert artifact.metrics.resolved_status == VerificationStatus.NO_DEFECT
+    assert artifact.metrics.to_dict()["status"] == "NO_DEFECT"
+    assert artifact.metrics.masked_reference_similarity is None
     assert artifact.metrics.unmasked_max_abs_diff == 0
     assert artifact.metrics.masked_pixels == 0
     assert artifact.metrics.backend_used == "qwen3_vl_no_defect_short_circuit"
@@ -812,3 +821,269 @@ def test_logo_two_pass_surface_precomposite_and_pixel_lock() -> None:
     # Strict pixel-lock outside binary_mask
     unmasked = out.localization.binary_mask == 0
     assert np.array_equal(out.final_corrected_rgb[unmasked], model_rgb[unmasked])
+
+
+def test_explicit_defect_action_and_custom_logo_two_pass_config() -> None:
+    """Verify explicit DefectAction avoids prompt substring misrouting and honors config."""
+
+    class _ActionBridge(ComfyQwenBridge):
+        def __init__(self, config: ComfyConfig, workflow_path: Path) -> None:
+            super().__init__(config, workflow_path)
+            self.calls: list[tuple[str, float | None, str]] = []
+
+        def _probe_live_server(self) -> str:
+            return "http://127.0.0.1:8000"
+
+        def restore_detail_roi(
+            self,
+            cropped_model_roi: NDArray[np.uint8],
+            cropped_product_ref: NDArray[np.uint8],
+            cropped_mask_greyscale: NDArray[np.uint8],
+            prompt: str,
+            case_id: str,
+            *,
+            denoise_override: float | None = None,
+        ) -> tuple[NDArray[np.uint8], str]:
+            self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
+            self.calls.append((case_id, denoise_override, prompt))
+            return cropped_model_roi.copy(), "comfyui_qwen_2_1 (action_stub)"
+
+    cfg = load_pipeline_config(ROOT_DIR / "config.yaml", base_dir=ROOT_DIR)
+    model_rgb = np.full((320, 320, 3), 240, dtype=np.uint8)
+    model_rgb[40:300, 60:240] = (70, 72, 76)
+    ref_rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+    ref_rgb[90:166, 20:236] = (245, 195, 55)
+
+    manifest = CaseManifest(
+        case_id="explicit_action",
+        title="Explicit Action",
+        garment_category="hoodie",
+        target_detail="Restore logo",
+        prompt="Edit <image1>: Remove the misspelling and restore KOVA matching <image2>.",
+        model_image_filename="m.png",
+        reference_image_filename="r.png",
+        model_target_box=NormalizedBox(0.22, 0.38, 0.56, 0.56),
+        reference_detail_box=NormalizedBox(0.08, 0.35, 0.92, 0.65),
+        reference_type=ReferenceType.LOGO,
+    )
+    custom_two_pass = LogoTwoPassConfig(
+        erase_denoise=0.95,
+        harmonize_denoise=0.40,
+        erase_prompt="Custom erase prompt <image1>.",
+    )
+
+    # Explicit REPLACE with "Remove" in prompt still runs 2-pass with custom config
+    replace_defect = DefectTarget(
+        defect_summary=manifest.target_detail,
+        model_target_box=manifest.model_target_box,
+        reference_detail_box=manifest.reference_detail_box,
+        edit_prompt=manifest.prompt,
+        action=DefectAction.REPLACE,
+    )
+    bridge_replace = _ActionBridge(cfg.comfyui, cfg.workflow_path)
+    execute_multi_defect_restoration(
+        original_model_rgb=model_rgb,
+        ref_rgb=ref_rgb,
+        base_manifest=manifest,
+        defects=[replace_defect],
+        masker=AutoMasker(cfg.masking),
+        bridge=bridge_replace,
+        compositor=PixelLockCompositor(),
+        logo_two_pass=custom_two_pass,
+    )
+    assert len(bridge_replace.calls) == 2
+    assert bridge_replace.calls[0] == (
+        "explicit_action_erase",
+        0.95,
+        "Custom erase prompt <image1>.",
+    )
+    assert bridge_replace.calls[1][0] == "explicit_action_harmonize"
+    assert bridge_replace.calls[1][1] == pytest.approx(0.40)
+
+    # Explicit ERASE skips 2-pass harmonize
+    erase_defect = DefectTarget(
+        defect_summary="Erase only",
+        model_target_box=manifest.model_target_box,
+        reference_detail_box=manifest.reference_detail_box,
+        edit_prompt="Edit <image1>: Erase printed graphic.",
+        action=DefectAction.ERASE,
+    )
+    bridge_erase = _ActionBridge(cfg.comfyui, cfg.workflow_path)
+    execute_multi_defect_restoration(
+        original_model_rgb=model_rgb,
+        ref_rgb=ref_rgb,
+        base_manifest=manifest,
+        defects=[erase_defect],
+        masker=AutoMasker(cfg.masking),
+        bridge=bridge_erase,
+        compositor=PixelLockCompositor(),
+        logo_two_pass=custom_two_pass,
+    )
+    assert len(bridge_erase.calls) == 1
+    assert bridge_erase.calls[0][0] == "explicit_action"
+
+
+def test_multi_defect_pipeline_fails_when_one_defect_fails(tmp_path: Path) -> None:
+    """Verify pipeline fails closed if Defect 1 fails verification even when Defect 2 matches."""
+    import cv2
+
+    base_cfg = load_pipeline_config(ROOT_DIR / "config.yaml", base_dir=ROOT_DIR)
+    tc_dir = tmp_path / "test_cases"
+    tc_dir.mkdir()
+
+    orig = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(orig, "WRONG", (46, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+    cv2.putText(orig, "BAD", (56, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+
+    ref = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(ref, "KOVA", (56, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+    cv2.putText(ref, "PRIME", (56, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+
+    Image.fromarray(orig).save(tc_dir / "multi_fail.png")
+    Image.fromarray(ref).save(tc_dir / "multi_fail_reference.png")
+
+    cfg = replace(
+        base_cfg,
+        test_cases_dir=tc_dir,
+        outputs_dir=tmp_path / "outputs",
+        verification=replace(base_cfg.verification, min_masked_similarity=0.55),
+    )
+
+    d1 = DefectTarget(
+        defect_summary="Top typo",
+        model_target_box=NormalizedBox(0.16, 0.16, 0.84, 0.36),
+        reference_detail_box=NormalizedBox(0.16, 0.16, 0.84, 0.36),
+        edit_prompt="Edit <image1>: Replace top wordmark with <image2>.",
+        action=DefectAction.REPLACE,
+    )
+    d2 = DefectTarget(
+        defect_summary="Bottom typo",
+        model_target_box=NormalizedBox(0.16, 0.64, 0.84, 0.84),
+        reference_detail_box=NormalizedBox(0.16, 0.64, 0.84, 0.84),
+        edit_prompt="Edit <image1>: Replace bottom wordmark with <image2>.",
+        action=DefectAction.REPLACE,
+    )
+    vlm_res = VLMInspectionResult(
+        has_defect=True,
+        defect_summary="Two defects",
+        model_target_box=d1.model_target_box,
+        reference_detail_box=d1.reference_detail_box,
+        edit_prompt=d1.edit_prompt,
+        inspector_source="qwen3_vl_8b (mock)",
+        defects=(d1, d2),
+    )
+
+    class _PartialInspector:
+        def inspect_garment_pair(self, *_a: object, **_kw: object) -> VLMInspectionResult:
+            return vlm_res
+
+    class _PartialBridge(ComfyQwenBridge):
+        def _probe_live_server(self) -> str:
+            return "http://127.0.0.1:8000"
+
+        def restore_detail_roi(
+            self,
+            cropped_model_roi: NDArray[np.uint8],
+            cropped_product_ref: NDArray[np.uint8],
+            cropped_mask_greyscale: NDArray[np.uint8],
+            prompt: str,
+            case_id: str,
+            *,
+            denoise_override: float | None = None,
+        ) -> tuple[NDArray[np.uint8], str]:
+            _ = (cropped_mask_greyscale, prompt, denoise_override)
+            self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
+            if case_id.endswith("_d1"):
+                # Defect 1 still wrong (only slight intensity shift so changed_pixels > 0)
+                bad = np.clip(cropped_model_roi.astype(np.int16) + 3, 0, 255).astype(np.uint8)
+                return bad, "comfyui_qwen_2_1 (partial_stub)"
+            return cropped_product_ref.copy(), "comfyui_qwen_2_1 (partial_stub)"
+
+    artifact = GarmentCorrectionPipeline(
+        cfg,
+        inspector=_PartialInspector(),  # type: ignore[arg-type]
+        bridge=_PartialBridge(cfg.comfyui, cfg.workflow_path),
+    ).run_case(tc_dir / "multi_fail.png")
+
+    assert artifact.metrics.passed is False
+    assert len(artifact.metrics.per_defect_similarities) == 2
+    assert artifact.metrics.per_defect_similarities[0] < 0.55
+    assert artifact.metrics.per_defect_similarities[1] >= 0.85
+
+
+def test_non_vlm_fallback_preserves_inferred_erase_action(tmp_path: Path) -> None:
+    """Verify MANIFEST_ROI and auto_vlm=False infer ERASE instead of forcing REPLACE."""
+    from src.ui_custom_handlers import run_custom_upload_ui
+
+    class _ShapeRecordingBridge(ComfyQwenBridge):
+        def __init__(self, config: ComfyConfig, workflow_path: Path) -> None:
+            super().__init__(config, workflow_path)
+            self.roi_shapes: list[tuple[int, int]] = []
+
+        def _probe_live_server(self) -> str:
+            return "http://127.0.0.1:8000"
+
+        def restore_detail_roi(
+            self,
+            cropped_model_roi: NDArray[np.uint8],
+            cropped_product_ref: NDArray[np.uint8],
+            cropped_mask_greyscale: NDArray[np.uint8],
+            prompt: str,
+            case_id: str,
+            *,
+            denoise_override: float | None = None,
+        ) -> tuple[NDArray[np.uint8], str]:
+            _ = (cropped_product_ref, prompt, case_id, denoise_override)
+            self._validate_inputs(cropped_model_roi, cropped_product_ref, cropped_mask_greyscale)
+            self.roi_shapes.append(cropped_model_roi.shape[:2])
+            edited = cropped_model_roi.copy()
+            edited[:, :] = (65, 70, 75)
+            return edited, "comfyui_qwen_2_1 (shape_stub)"
+
+    base_cfg = load_pipeline_config(ROOT_DIR / "config.yaml", base_dir=ROOT_DIR)
+    tc_dir = tmp_path / "test_cases"
+    tc_dir.mkdir()
+    img = np.full((1024, 1024, 3), 40, dtype=np.uint8)
+    Image.fromarray(img).save(tc_dir / "erase_manifest.png")
+    Image.fromarray(img).save(tc_dir / "erase_manifest_reference.png")
+    # Small <=8% target box that would trigger 256x256 micro-ROI if forced to REPLACE
+    (tc_dir / "erase_manifest.json").write_text(
+        json.dumps(
+            {
+                "model_target_box": [0.30, 0.30, 0.34, 0.34],
+                "reference_detail_box": [0.30, 0.30, 0.34, 0.34],
+                "prompt": "Edit <image1>: Remove and erase misplaced badge from <image2>.",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = replace(
+        base_cfg,
+        test_cases_dir=tc_dir,
+        outputs_dir=tmp_path / "outputs",
+        masking=replace(base_cfg.masking, strategy=MaskingStrategy.MANIFEST_ROI),
+    )
+
+    pipe_bridge = _ShapeRecordingBridge(cfg.comfyui, cfg.workflow_path)
+    GarmentCorrectionPipeline(cfg, bridge=pipe_bridge).run_case(tc_dir / "erase_manifest.png")
+    assert pipe_bridge.roi_shapes == [(1024, 1024)]
+
+    ui_bridge = _ShapeRecordingBridge(cfg.comfyui, cfg.workflow_path)
+    run_custom_upload_ui(
+        img,
+        img,
+        m_xmin=0.30,
+        m_ymin=0.30,
+        m_xmax=0.34,
+        m_ymax=0.34,
+        r_xmin=0.30,
+        r_ymin=0.30,
+        r_xmax=0.34,
+        r_ymax=0.34,
+        prompt="Edit <image1>: Remove and erase misplaced badge from <image2>.",
+        auto_vlm=False,
+        config_override=cfg,
+        bridge=ui_bridge,
+    )
+    assert ui_bridge.roi_shapes == [(1024, 1024)]

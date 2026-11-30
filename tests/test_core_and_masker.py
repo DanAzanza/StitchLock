@@ -18,8 +18,10 @@ from src.auto_masker import (
 )
 from src.comfy_client import ComfyQwenBridge
 from src.models import (
+    CaseManifest,
     ComfyConfig,
     ConfigurationError,
+    DefectAction,
     LocalizationError,
     MaskingConfig,
     MaskingStrategy,
@@ -465,11 +467,11 @@ def test_standalone_logo_masker_and_transparent_png_handling(tmp_path: Path) -> 
     # 3/4 pose perspective skew estimation & 2.5D precomposite warp direction
     pose_model = np.full((400, 400, 3), 240, dtype=np.uint8)
     pose_model[80:360, 100:280] = (15, 16, 20)  # Garment silhouette spanning x=100..280
-    left_back_skew = AutoMasker._estimate_garment_perspective_skew(
+    left_back_skew = AutoMasker.estimate_garment_perspective_skew(
         pose_model, PixelBBox(110, 160, 180, 210)
     )
     assert left_back_skew < -0.08
-    center_skew = AutoMasker._estimate_garment_perspective_skew(
+    center_skew = AutoMasker.estimate_garment_perspective_skew(
         pose_model, PixelBBox(155, 160, 225, 210)
     )
     assert center_skew == 0.0
@@ -628,3 +630,60 @@ def test_surface_warp_slope_folds_and_relighting() -> None:
             ref_detail_bbox=PixelBBox(20, 40, 300, 120),
             binary_mask=bad_mask,
         )
+
+
+def test_logo_two_pass_config_validation_and_manifest_action_precedence(tmp_path: Path) -> None:
+    """Verify LogoTwoPassConfig bounds and CaseManifest.action precedence."""
+    import yaml
+
+    base_yaml = yaml.safe_load((ROOT_DIR / "config.yaml").read_text(encoding="utf-8"))
+    for bad_section, match in [
+        (
+            {"erase_denoise": 0.0, "harmonize_denoise": 0.48, "erase_prompt": "Erase"},
+            "erase_denoise",
+        ),
+        (
+            {"erase_denoise": 1.0, "harmonize_denoise": 1.5, "erase_prompt": "Erase"},
+            "harmonize_denoise",
+        ),
+        ({"erase_denoise": 1.0, "harmonize_denoise": 0.48, "erase_prompt": "   "}, "erase_prompt"),
+    ]:
+        bad_cfg_path = tmp_path / "bad_config.yaml"
+        bad_data = dict(base_yaml)
+        bad_data["logo_two_pass"] = bad_section
+        bad_cfg_path.write_text(yaml.safe_dump(bad_data), encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=match):
+            load_pipeline_config(bad_cfg_path, base_dir=ROOT_DIR)
+
+    masker = AutoMasker(MaskingConfig(strategy=MaskingStrategy.AUTO_VISION))
+    large_model = np.full((1024, 1024, 3), 40, dtype=np.uint8)
+    large_ref = np.full((1024, 1024, 3), 40, dtype=np.uint8)
+    base_manifest = CaseManifest(
+        case_id="action_precedence",
+        title="Action Precedence",
+        garment_category="top",
+        target_detail="micro emblem",
+        prompt="Edit <image1>: Remove the misspelling from <image2>.",
+        model_image_filename="m.png",
+        reference_image_filename="r.png",
+        model_target_box=NormalizedBox(0.32, 0.25, 0.36, 0.29),
+        reference_detail_box=NormalizedBox(0.32, 0.25, 0.36, 0.29),
+    )
+
+    # Explicit REPLACE action uses micro-ROI even when prompt contains "Remove"
+    replace_loc = masker.localize_and_mask(
+        large_model, large_ref, replace(base_manifest, action=DefectAction.REPLACE)
+    )
+    assert replace_loc.context_bbox.width == 256
+
+    # Explicit ERASE action forces full-frame context even if prompt says "Replace"
+    erase_loc = masker.localize_and_mask(
+        large_model,
+        large_ref,
+        replace(
+            base_manifest,
+            prompt="Edit <image1>: Replace old patch with blank <image2>.",
+            action=DefectAction.ERASE,
+        ),
+    )
+    assert erase_loc.context_bbox == PixelBBox(0, 0, 1024, 1024)

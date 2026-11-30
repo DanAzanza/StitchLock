@@ -16,16 +16,20 @@ from src.comfy_client import ComfyQwenBridge
 from src.models import (
     CaseManifest,
     ComfyConfig,
+    DefectVerificationRegion,
     LocalizationResult,
     NormalizedBox,
     PipelineConfig,
     PixelBBox,
     ReferenceType,
     VerificationConfig,
+    VerificationError,
     VerificationMetrics,
+    VerificationStatus,
     load_pipeline_config,
 )
 from src.pipeline import GarmentCorrectionPipeline, run_vlm_post_check
+from src.restoration import build_multi_defect_reference_strip
 from src.ui_custom_handlers import run_custom_upload_ui
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector
@@ -78,6 +82,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         reference_crop=ref_kova_crop,
     )
     assert pass_tight.passed is True
+    assert pass_tight.masked_reference_similarity is not None
     assert pass_tight.masked_reference_similarity >= 0.90
 
     pass_dilated = verifier.verify(
@@ -88,6 +93,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         reference_crop=ref_kova_crop,
     )
     assert pass_dilated.passed is True
+    assert pass_dilated.masked_reference_similarity is not None
     assert pass_dilated.masked_reference_similarity >= 0.85
 
     fail_tight = verifier.verify(
@@ -98,6 +104,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         reference_crop=ref_kova_crop,
     )
     assert fail_tight.passed is False
+    assert fail_tight.masked_reference_similarity is not None
     assert fail_tight.masked_reference_similarity < 0.55
 
     fail_dilated = verifier.verify(
@@ -108,6 +115,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         reference_crop=ref_kova_crop,
     )
     assert fail_dilated.passed is False
+    assert fail_dilated.masked_reference_similarity is not None
     assert fail_dilated.masked_reference_similarity < 0.55
 
     # Pure ERASE on shaded sage fabric vs un-erased orange remnant
@@ -131,6 +139,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         reference_crop=ref_sage_patch,
     )
     assert clean_erase.passed is True
+    assert clean_erase.masked_reference_similarity is not None
     assert clean_erase.masked_reference_similarity >= 0.85
 
     repaired_with_remnant = sage_clean.copy()
@@ -144,6 +153,7 @@ def test_verifier_distinguishes_misspelled_typography_from_authentic_logo() -> N
         erase_mask,
         reference_crop=ref_sage_patch,
     )
+    assert dirty_erase.masked_reference_similarity is not None
     assert dirty_erase.masked_reference_similarity <= (
         clean_erase.masked_reference_similarity - 0.05
     )
@@ -378,3 +388,188 @@ def test_vlm_post_check_parser_pipeline_and_custom_upload_fail_closed(
     )
     assert ui_fail_payload["passed"] is False
     assert ui_fail_payload["vlm_post_check_passed"] is False
+
+
+def test_verifier_rejects_empty_and_full_masks() -> None:
+    img = _draw_centered_wordmark("KOVA")
+    verifier = PixelLockVerifier(VerificationConfig())
+
+    with pytest.raises(VerificationError, match="non-empty"):
+        verifier.verify("empty_mask", img, img, np.zeros((256, 256), dtype=np.uint8))
+
+    with pytest.raises(VerificationError, match="non-empty"):
+        verifier.verify("full_mask", img, img, np.ones((256, 256), dtype=np.uint8))
+
+
+def test_verifier_rejects_single_off_by_one_unmasked_pixel() -> None:
+    orig = _draw_centered_wordmark("KROVX")
+    ref = _draw_centered_wordmark("KOVA")
+    mask = np.zeros((256, 256), dtype=np.uint8)
+    mask[92:148, 52:204] = 1
+    repaired = np.where(mask[..., None] > 0, ref, orig)
+    # Tamper exactly 1 pixel immediately adjacent to mask boundary (y=91, x=52)
+    repaired[91, 52, 0] = (int(repaired[91, 52, 0]) + 3) % 256
+
+    metrics = PixelLockVerifier(VerificationConfig(min_masked_similarity=0.55)).verify(
+        "off_by_one", orig, repaired, mask, reference_crop=ref[92:148, 52:204]
+    )
+    assert metrics.passed is False
+    assert metrics.resolved_status == VerificationStatus.FAIL
+    assert metrics.unmasked_changed_pixels_count == 1
+    assert metrics.unmasked_max_abs_diff > 0
+
+
+def test_verifier_rejects_unchanged_masked_region() -> None:
+    orig = _draw_centered_wordmark("KOVA")
+    mask = np.zeros((256, 256), dtype=np.uint8)
+    mask[92:148, 52:204] = 1
+    metrics = PixelLockVerifier(VerificationConfig()).verify(
+        "unchanged_mask", orig, orig.copy(), mask, reference_crop=orig[92:148, 52:204]
+    )
+    assert metrics.passed is False
+    assert metrics.masked_changed_pixels_count == 0
+
+
+def test_verifier_multi_defect_fails_if_first_defect_fails_even_when_second_passes() -> None:
+    orig = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(orig, "WRONG", (46, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+    cv2.putText(orig, "BAD", (56, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+
+    ref = np.full((256, 256, 3), (24, 34, 58), dtype=np.uint8)
+    cv2.putText(ref, "KOVA", (56, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+    cv2.putText(ref, "PRIME", (56, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (245, 245, 245), 2)
+
+    mask_top = np.zeros((256, 256), dtype=np.uint8)
+    mask_top[40:90, 40:215] = 1
+    mask_bot = np.zeros((256, 256), dtype=np.uint8)
+    mask_bot[165:215, 40:215] = 1
+    union_mask = np.maximum(mask_top, mask_bot)
+
+    regions = (
+        DefectVerificationRegion(
+            defect_summary="Top wordmark",
+            binary_mask=mask_top,
+            target_bbox=PixelBBox(40, 40, 215, 90),
+            ref_detail_bbox=PixelBBox(40, 40, 215, 90),
+            reference_crop=ref[40:90, 40:215].copy(),
+        ),
+        DefectVerificationRegion(
+            defect_summary="Bottom wordmark",
+            binary_mask=mask_bot,
+            target_bbox=PixelBBox(40, 165, 215, 215),
+            ref_detail_bbox=PixelBBox(40, 165, 215, 215),
+            reference_crop=ref[165:215, 40:215].copy(),
+        ),
+    )
+
+    verifier = PixelLockVerifier(VerificationConfig(min_masked_similarity=0.55))
+
+    # Defect 1 still has misspelled "WRONG" (tweaked 1px), Defect 2 repaired to "PRIME"
+    partial_fix = orig.copy()
+    partial_fix[165:215, 40:215] = ref[165:215, 40:215]
+    partial_fix[45, 45, 0] = (int(partial_fix[45, 45, 0]) + 5) % 256
+
+    fail_metrics = verifier.verify(
+        "multi_partial",
+        orig,
+        partial_fix,
+        union_mask,
+        defect_regions=regions,
+    )
+    assert fail_metrics.passed is False
+    assert len(fail_metrics.per_defect_similarities) == 2
+    assert fail_metrics.masked_reference_similarity == min(fail_metrics.per_defect_similarities)
+    assert fail_metrics.per_defect_similarities[0] < 0.55
+    assert fail_metrics.per_defect_similarities[1] >= 0.85
+
+    # Both defects repaired cleanly -> passes
+    full_fix = np.where(union_mask[..., None] > 0, ref, orig)
+    pass_metrics = verifier.verify(
+        "multi_full",
+        orig,
+        full_fix,
+        union_mask,
+        defect_regions=regions,
+    )
+    assert pass_metrics.passed is True
+    assert len(pass_metrics.per_defect_similarities) == 2
+    assert min(pass_metrics.per_defect_similarities) >= 0.85
+
+
+def test_verify_no_defect_honest_status_and_tamper_detection() -> None:
+    orig = _draw_centered_wordmark("KOVA")
+    verifier = PixelLockVerifier(VerificationConfig())
+
+    clean = verifier.verify_no_defect("clean_case", orig, orig.copy())
+    assert clean.passed is True
+    assert clean.resolved_status == VerificationStatus.NO_DEFECT
+    assert clean.masked_reference_similarity is None
+    assert clean.to_dict()["status"] == "NO_DEFECT"
+    assert clean.to_dict()["masked_reference_similarity"] is None
+
+    tampered = orig.copy()
+    tampered[10, 10, 1] = (int(tampered[10, 10, 1]) + 7) % 256
+    dirty = verifier.verify_no_defect("dirty_case", orig, tampered)
+    assert dirty.passed is False
+    assert dirty.resolved_status == VerificationStatus.FAIL
+    assert dirty.unmasked_changed_pixels_count == 1
+
+
+def test_render_four_panel_report_no_defect_and_multi_defect_strip() -> None:
+    orig = _draw_centered_wordmark("KOVA")
+    verifier = PixelLockVerifier(VerificationConfig())
+    no_defect_metrics = verifier.verify_no_defect("report_no_defect", orig, orig.copy())
+
+    strip = build_multi_defect_reference_strip([orig[20:90, 20:100], orig[100:180, 40:140]])
+    assert strip.ndim == 3 and strip.shape[2] == 3 and strip.shape[1] > 100
+
+    report = verifier.render_four_panel_report(
+        orig,
+        orig.copy(),
+        np.zeros((256, 256), dtype=np.uint8),
+        strip,
+        no_defect_metrics,
+    )
+    assert report.shape[0] > 256 and report.shape[1] > 256
+
+
+def test_verifier_rejects_malformed_defect_regions() -> None:
+    """Verify _verify_defect_regions fails fast on wrong mask shape or empty region mask."""
+    orig = _draw_centered_wordmark("KROVX")
+    ref = _draw_centered_wordmark("KOVA")
+    valid_mask = np.zeros((256, 256), dtype=np.uint8)
+    valid_mask[92:148, 52:204] = 1
+    repaired = np.where(valid_mask[..., None] > 0, ref, orig)
+    verifier = PixelLockVerifier(VerificationConfig())
+
+    wrong_shape_region = DefectVerificationRegion(
+        defect_summary="Bad shape",
+        binary_mask=np.ones((64, 64), dtype=np.uint8),
+        target_bbox=PixelBBox(0, 0, 64, 64),
+        ref_detail_bbox=PixelBBox(52, 92, 204, 148),
+        reference_crop=ref[92:148, 52:204],
+    )
+    with pytest.raises(VerificationError, match="does not match image"):
+        verifier.verify(
+            "bad_region_shape",
+            orig,
+            repaired,
+            valid_mask,
+            defect_regions=(wrong_shape_region,),
+        )
+
+    empty_region = DefectVerificationRegion(
+        defect_summary="Empty mask",
+        binary_mask=np.zeros((256, 256), dtype=np.uint8),
+        target_bbox=PixelBBox(52, 92, 204, 148),
+        ref_detail_bbox=PixelBBox(52, 92, 204, 148),
+        reference_crop=ref[92:148, 52:204],
+    )
+    with pytest.raises(VerificationError, match="empty binary_mask"):
+        verifier.verify(
+            "empty_region_mask",
+            orig,
+            repaired,
+            valid_mask,
+            defect_regions=(empty_region,),
+        )

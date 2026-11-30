@@ -839,3 +839,42 @@ def test_reference_type_classification_and_logo_inspection_flow(
     )
     assert bogus_parsed.reference_detail_box.x_min <= 0.09
     assert bogus_parsed.reference_detail_box.x_max >= 0.91
+
+
+def test_vlm_defect_action_inference_and_explicit_override() -> None:
+    """Verify DefectAction inference avoids erase misrouting and respects explicit JSON action."""
+    from src.models import DefectAction
+    from src.vlm_parsing import infer_defect_action
+
+    assert (
+        infer_defect_action("Edit <image1>: Remove the misspelling and restore KOVA from <image2>.")
+        == DefectAction.REPLACE
+    )
+    assert infer_defect_action("Edit <image1>: Remove and erase the misplaced patch.") == (
+        DefectAction.ERASE
+    )
+    assert infer_defect_action("Edit <image1>: Add ONLY the crest from <image2>.") == (
+        DefectAction.INSERT
+    )
+
+    model_rgb = np.full((256, 256, 3), 24, dtype=np.uint8)
+    model_rgb[80:160, 80:160] = (230, 230, 230)
+    ref_rgb = model_rgb.copy()
+    raw = json.dumps(
+        {
+            "has_defect": True,
+            "defect_summary": "Mixed wording",
+            "defects": [
+                {
+                    "defect_summary": "Explicit replace despite remove wording",
+                    "action": "replace",
+                    "model_bbox_2d": [300, 300, 620, 620],
+                    "ref_bbox_2d": [300, 300, 620, 620],
+                    "edit_prompt": "Edit <image1>: Remove old typo and restore KOVA.",
+                }
+            ],
+        }
+    )
+    parsed = Qwen3VLInspector.parse_vlm_json_response(raw, model_rgb, ref_rgb)
+    assert parsed.resolved_defects[0].action == DefectAction.REPLACE
+    assert parsed.to_dict()["defects"][0]["action"] == "replace"

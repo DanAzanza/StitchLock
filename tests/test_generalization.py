@@ -498,6 +498,7 @@ def test_ten_holdout_garments_generalize_without_tuning(
         if case_id == "09_olive_parka_lower_hem":
             assert artifact.localization.target_bbox.y1 >= int(0.60 * 1024)
         if case_id == "10_slate_chino_pure_erase":
+            assert artifact.metrics.masked_reference_similarity is not None
             assert artifact.metrics.masked_reference_similarity >= 0.85
 
 
