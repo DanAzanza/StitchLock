@@ -32,12 +32,33 @@ from src.models import (
     MaskingStrategy,
     PipelineConfig,
     PixelBBox,
-    ReferenceType,
     VerificationMetrics,
     resolve_safe_path,
 )
+from src.restoration import (
+    RestorationPassOutput,
+    execute_multi_defect_restoration,
+    extract_reference_detail_crop,
+)
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector, VLMInspectionResult
+from src.vlm_parsing import infer_defect_action
+
+__all__ = [
+    "REPORTS_SUBDIR",
+    "CaseExecutionArtifact",
+    "GarmentCorrectionPipeline",
+    "RestorationPassOutput",
+    "convert_reference_image_to_rgb",
+    "diff_heatmap_filename",
+    "execute_multi_defect_restoration",
+    "extract_padded_roi",
+    "extract_reference_detail_crop",
+    "persist_correction_outputs",
+    "run_vlm_post_check",
+    "save_json_atomic",
+    "save_rgb_atomic",
+]
 
 REPORTS_SUBDIR = "_reports"
 LOGGER = logging.getLogger("garment_fix.pipeline")
@@ -78,16 +99,6 @@ def diff_heatmap_filename(case_id: str, amplification_factor: float = 4.0) -> st
     """Build deterministic heatmap filename encoding the amplification factor."""
     factor_tag = max(1, int(round(amplification_factor)))
     return f"{case_id}_diff_heatmap_x{factor_tag}.png"
-
-
-def extract_reference_detail_crop(
-    ref_rgb: NDArray[np.uint8], ref_detail_bbox: PixelBBox
-) -> NDArray[np.uint8]:
-    """Extract the localized reference detail patch defined by ref_detail_bbox."""
-    return ref_rgb[
-        ref_detail_bbox.y1 : ref_detail_bbox.y2,
-        ref_detail_bbox.x1 : ref_detail_bbox.x2,
-    ].copy()
 
 
 def save_rgb_atomic(
@@ -230,159 +241,6 @@ def run_vlm_post_check(
 
 
 @dataclass(frozen=True)
-class RestorationPassOutput:
-    """Aggregated output from sequential single- or multi-defect restoration."""
-
-    localization: LocalizationResult
-    restored_roi_rgb: NDArray[np.uint8]
-    final_corrected_rgb: NDArray[np.uint8]
-    backend_used: str
-
-
-def execute_multi_defect_restoration(
-    *,
-    original_model_rgb: NDArray[np.uint8],
-    ref_rgb: NDArray[np.uint8],
-    base_manifest: CaseManifest,
-    defects: Sequence[DefectTarget],
-    masker: AutoMasker,
-    bridge: ComfyQwenBridge,
-    compositor: PixelLockCompositor,
-    detection_prefix: str = "",
-) -> RestorationPassOutput:
-    """Sequentially localize, repair, and composite one or more separated defects."""
-    if not defects:
-        raise ConfigurationError(
-            f"Cannot execute restoration for '{base_manifest.case_id}': "
-            "zero defect targets supplied."
-        )
-
-    height, width = original_model_rgb.shape[:2]
-    current_rgb = original_model_rgb.copy()
-    union_binary_mask = np.zeros((height, width), dtype=np.uint8)
-    union_feathered_mask = np.zeros((height, width), dtype=np.float32)
-
-    last_loc: LocalizationResult | None = None
-    last_restored_roi = original_model_rgb.copy()
-    backend_used = ""
-    total = len(defects)
-
-    for idx, defect in enumerate(defects, start=1):
-        step_manifest = replace(
-            base_manifest,
-            target_detail=defect.defect_summary,
-            model_target_box=defect.model_target_box,
-            reference_detail_box=defect.reference_detail_box,
-            prompt=defect.edit_prompt,
-        )
-        loc = masker.localize_and_mask(
-            model_rgb=current_rgb,
-            ref_rgb=ref_rgb,
-            manifest=step_manifest,
-        )
-        step_case_id = f"{base_manifest.case_id}_d{idx}" if total > 1 else base_manifest.case_id
-        is_erase = "remove" in defect.edit_prompt.lower() or "erase" in defect.edit_prompt.lower()
-        use_logo_two_pass = (
-            base_manifest.reference_type == ReferenceType.LOGO and total == 1 and not is_erase
-        )
-        if use_logo_two_pass:
-            erase_prompt = (
-                "Edit <image1>: Remove and erase the printed graphic/wordmark inside the "
-                "masked region completely, leaving clean seamless plain garment fabric matching "
-                "the surrounding cloth color, texture, folds, and lighting while keeping any "
-                "overlapping foreground hood, collar, or hair completely intact."
-            )
-            erased_roi, _ = bridge.restore_detail_roi(
-                cropped_model_roi=loc.cropped_model_roi,
-                cropped_product_ref=loc.cropped_model_roi,
-                cropped_mask_greyscale=loc.cropped_mask_greyscale,
-                prompt=erase_prompt,
-                case_id=f"{step_case_id}_erase",
-                denoise_override=1.0,
-            )
-            clean_rgb = compositor.composite(
-                original_image=current_rgb,
-                restored_roi=erased_roi,
-                binary_mask=loc.binary_mask,
-                feathered_mask=loc.feathered_mask,
-                context_bbox=loc.context_bbox,
-            )
-            skew = AutoMasker._estimate_garment_perspective_skew(clean_rgb, loc.target_bbox)
-            precomp_rgb = AutoMasker.build_perspective_logo_precomposite(
-                clean_model_rgb=clean_rgb,
-                ref_rgb=ref_rgb,
-                target_bbox=loc.target_bbox,
-                ref_detail_bbox=loc.ref_detail_bbox,
-                perspective_skew=skew,
-                binary_mask=loc.binary_mask,
-                original_model_rgb=current_rgb,
-            )
-            cb = loc.context_bbox
-            harmonize_roi = precomp_rgb[cb.y1 : cb.y2, cb.x1 : cb.x2].copy()
-            restored_roi_rgb, backend_used = bridge.restore_detail_roi(
-                cropped_model_roi=harmonize_roi,
-                cropped_product_ref=loc.cropped_product_ref,
-                cropped_mask_greyscale=loc.cropped_mask_greyscale,
-                prompt=defect.edit_prompt,
-                case_id=f"{step_case_id}_harmonize",
-                denoise_override=0.48,
-            )
-        else:
-            restored_roi_rgb, backend_used = bridge.restore_detail_roi(
-                cropped_model_roi=loc.cropped_model_roi,
-                cropped_product_ref=loc.cropped_product_ref,
-                cropped_mask_greyscale=loc.cropped_mask_greyscale,
-                prompt=defect.edit_prompt,
-                case_id=step_case_id,
-            )
-        current_rgb = compositor.composite(
-            original_image=current_rgb,
-            restored_roi=restored_roi_rgb,
-            binary_mask=loc.binary_mask,
-            feathered_mask=loc.feathered_mask,
-            context_bbox=loc.context_bbox,
-        )
-        union_binary_mask = np.maximum(union_binary_mask, loc.binary_mask)
-        union_feathered_mask = np.maximum(union_feathered_mask, loc.feathered_mask)
-        last_loc = loc
-        last_restored_roi = restored_roi_rgb
-
-    if last_loc is None:
-        raise ConfigurationError(
-            f"Restoration loop produced no localization for '{base_manifest.case_id}'."
-        )
-
-    # Enforce global hard pixel-lock relative to original_model_rgb outside union_binary_mask
-    final_corrected_rgb = np.where(
-        union_binary_mask[..., None] > 0, current_rgb, original_model_rgb
-    )
-    cleaned_feather = np.where(union_binary_mask > 0, union_feathered_mask, np.float32(0.0))
-    base_method = (
-        f"{detection_prefix} + {last_loc.detection_method}"
-        if detection_prefix
-        else last_loc.detection_method
-    )
-    detection_method = f"{base_method} ({total} defects)" if total > 1 else base_method
-    aggregated_loc = LocalizationResult(
-        binary_mask=union_binary_mask,
-        feathered_mask=cleaned_feather,
-        cropped_model_roi=original_model_rgb.copy(),
-        cropped_product_ref=ref_rgb.copy() if total > 1 else last_loc.cropped_product_ref,
-        cropped_mask_greyscale=np.clip(np.round(cleaned_feather * 255.0), 0, 255).astype(np.uint8),
-        context_bbox=last_loc.context_bbox,
-        target_bbox=last_loc.target_bbox,
-        ref_detail_bbox=last_loc.ref_detail_bbox,
-        detection_method=detection_method,
-    )
-    return RestorationPassOutput(
-        localization=aggregated_loc,
-        restored_roi_rgb=last_restored_roi,
-        final_corrected_rgb=final_corrected_rgb,
-        backend_used=backend_used,
-    )
-
-
-@dataclass(frozen=True)
 class CaseExecutionArtifact:
     """In-memory and on-disk artifacts produced for a single garment correction case."""
 
@@ -491,12 +349,18 @@ class GarmentCorrectionPipeline:
                     f"Case '{manifest.case_id}' has no manifest ROI boxes for 'manifest_roi' mode. "
                     f"Add a '{manifest.case_id}.json' sidecar or use '--strategy auto_vision'."
                 )
+            fallback_action = (
+                manifest.action
+                if manifest.action is not None
+                else infer_defect_action(manifest.prompt)
+            )
             defects = (
                 DefectTarget(
                     defect_summary=manifest.target_detail,
                     model_target_box=manifest.model_target_box,
                     reference_detail_box=manifest.reference_detail_box,
                     edit_prompt=manifest.prompt,
+                    action=fallback_action,
                 ),
             )
 
@@ -510,6 +374,7 @@ class GarmentCorrectionPipeline:
             bridge=self._bridge,
             compositor=self._compositor,
             detection_prefix=detection_prefix,
+            logo_two_pass=self._config.logo_two_pass,
         )
         localization = restoration.localization
         restored_roi_rgb = restoration.restored_roi_rgb
@@ -527,6 +392,7 @@ class GarmentCorrectionPipeline:
             reference_crop=extract_reference_detail_crop(
                 reference_product_rgb, localization.ref_detail_bbox
             ),
+            defect_regions=restoration.defect_regions,
         )
         if self._config.verification.enable_vlm_post_check:
             metrics = self._run_vlm_post_check(
@@ -626,20 +492,10 @@ class GarmentCorrectionPipeline:
         )
         final_corrected_rgb = original_model_rgb.copy()
         restored_roi_rgb = cropped_model_roi.copy()
-        total_px = int(height * width)
-        metrics = VerificationMetrics(
+        metrics = self._verifier.verify_no_defect(
             case_id=manifest.case_id,
-            passed=True,
-            unmasked_max_abs_diff=0,
-            unmasked_changed_pixels_count=0,
-            unmasked_changed_pixels_pct=0.0,
-            unmasked_psnr=100.0,
-            unmasked_ssim=1.0,
-            masked_mean_abs_diff=0.0,
-            masked_changed_pixels_count=0,
-            total_pixels=total_px,
-            unmasked_pixels=total_px,
-            masked_pixels=0,
+            original_image=original_model_rgb,
+            final_image=final_corrected_rgb,
             backend_used="qwen3_vl_no_defect_short_circuit",
             detection_method=localization.detection_method,
         )

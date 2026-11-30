@@ -29,6 +29,7 @@ from src.comfy_client import encode_png_rgb, execute_comfy_prompt, upload_png_by
 from src.models import (
     ComfyConfig,
     ComfyExecutionError,
+    DefectAction,
     DefectTarget,
     HeuristicConfig,
     NormalizedBox,
@@ -44,6 +45,22 @@ from src.vlm_heuristics import (
     tighten_standalone_logo_box,
     tighten_target_graphic_box,
 )
+from src.vlm_parsing import (
+    DEFAULT_INSPECTION_PROMPT,
+    LOGO_REFERENCE_INSPECTION_PROMPT,
+    POST_CHECK_PROMPT,
+    REFERENCE_CLASSIFICATION_PROMPT,
+    boxes_overlap_strongly,
+    combine_defect_pair,
+    extract_raw_defect_entries,
+    infer_defect_action,
+    merge_overlapping_defects,
+    normalize_edit_prompt,
+    parse_box_1000,
+    parse_post_check_json,
+    parse_reference_type_json,
+    parse_single_defect_action,
+)
 
 LOGGER = logging.getLogger("garment_fix.vlm_inspector")
 _DEFAULT_HEURISTICS = HeuristicConfig()
@@ -57,96 +74,6 @@ _LOOKUP_FALLBACK_ERRORS = (
     KeyError,
     ValueError,
     OSError,
-)
-
-DEFAULT_INSPECTION_PROMPT = (
-    "Compare Image 1 (generated On-Model photo) and Image 2 "
-    "(authentic full-garment Product Reference).\n"
-    "1. Identify ALL distinct garment defects where a logo, emblem, embroidery, patch, or text "
-    "in Image 1 is hallucinated, misspelled, wrong scale, or in the WRONG POSITION compared to "
-    "Image 2 (0 if accurate, 1 for an in-place defect, up to 4 separated regions).\n"
-    "   - GROUPING RULE: Keep one emblem together with any text/signature directly beneath it "
-    "as ONE single defect box. ONLY split into multiple entries in 'defects' when errors sit "
-    "on separated parts of the garment.\n"
-    "   - MISPLACED LOGO RULE: If a logo/patch on Image 1 sits on the WRONG garment zone compared "
-    "to Image 2 (for example, low mid-thigh on Image 1 instead of high near the hip pocket in "
-    "Image 2, so the true position in Image 1 is blank fabric), emit TWO SEPARATED defect "
-    "entries:\n"
-    "     (a) ERASE entry: model_bbox_2d = tight around the misplaced logo in Image 1, "
-    "ref_bbox_2d = empty plain fabric at the matching zone in Image 2, edit_prompt = "
-    "'Edit <image1>: Remove and erase the misplaced logo completely, leaving clean seamless "
-    "plain garment fabric matching <image2>.'\n"
-    "     (b) INSERT entry: model_bbox_2d = tight box on the EMPTY garment location in Image 1 "
-    "corresponding anatomically to where the detail sits in Image 2 (e.g., upper thigh below "
-    "pocket), ref_bbox_2d = tight box around the authentic detail in Image 2, edit_prompt = "
-    "'Edit <image1>: Add ONLY the authentic <graphic, colors, count> from Image 2 onto this "
-    "spot, matching <image2> in position and size.'\n"
-    "2. For each defect entry, provide two INDEPENDENT 2D bounding boxes [xmin, ymin, xmax, ymax] "
-    "(scale 0 to 1000):\n"
-    "   - model_bbox_2d: TIGHT box enclosing ONLY that defective/target spot in Image 1 "
-    "(never touching hands/skin or spanning unrelated intact logos).\n"
-    "   - ref_bbox_2d: TIGHT box in Image 2 measured strictly in Image 2's own pixel space.\n"
-    "3. For in-place defects, write ONE direct imperative edit_prompt starting with 'Replace':\n"
-    "'Edit <image1>: Replace <the defective graphic and any text beneath it> with ONLY "
-    "<the exact authentic graphic, emblem count, colors, and text from Image 2>, erasing the old "
-    "shape completely and matching <image2> in position and size.'\n"
-    "IMPORTANT rules for edit_prompt:\n"
-    "- NEVER say 'left chest', 'right chest', 'left leg', or 'right thigh' (viewer vs. wearer "
-    "perspective swaps sides); refer directly to the visible graphic or garment pocket/seam.\n"
-    "- State exact emblem count and clear details matching <image2> directly.\n"
-    "Respond ONLY with valid JSON:\n"
-    '{"has_defect": true, "defect_summary": "...", "defects": ['
-    '{"defect_summary": "...", "model_bbox_2d": [xmin, ymin, xmax, ymax], '
-    '"ref_bbox_2d": [xmin, ymin, xmax, ymax], '
-    '"edit_prompt": "Edit <image1>: Replace ... with ..."}]}'
-)
-
-POST_CHECK_PROMPT = (
-    "Compare Image 1 (repaired On-Model detail) and Image 2 (authentic Product Reference).\n"
-    "Target detail context: {target_detail}\n"
-    "Verify STRICTLY whether the repaired garment logo, typography, colors, and emblem shapes "
-    "in Image 1 match Image 2 accurately without misspelled letters, extra shapes, or "
-    "un-erased remnants.\n"
-    'Respond ONLY with valid JSON: {{"passed": true, "reason": "..."}} '
-    'or {{"passed": false, "reason": "..."}}'
-)
-
-REFERENCE_CLASSIFICATION_PROMPT = (
-    "Look at Image 1. Is it a photo of a clothing garment or apparel item "
-    "(such as a shirt, hoodie, jacket, sweatshirt, dress, or pants), OR is it a standalone "
-    "logo, emblem, badge, or graphic artwork (with no clothing garment visible)?\n"
-    'Respond ONLY with valid JSON: {"reference_type": "garment"} or {"reference_type": "logo"}'
-)
-
-LOGO_REFERENCE_INSPECTION_PROMPT = (
-    "Image 1 is an On-Model garment photo. Image 2 is a standalone replacement LOGO graphic "
-    "(the entire foreground graphic in Image 2 is the replacement logo).\n"
-    "Locate the ONE primary/main logo, wordmark, or graphic on the main body (back or "
-    "chest/front) of the garment in Image 1 that should be replaced by the logo in Image 2.\n"
-    "Rules:\n"
-    "1. Choose the single most prominent central/primary logo or text graphic on the main body "
-    "(back or chest/front) of the garment in Image 1. IGNORE secondary smaller sleeve patches, "
-    "shoulder badges, or sleeve stripes unless no main body graphic exists.\n"
-    '2. Emit exactly ONE entry in "defects" with "has_defect": true (emit "has_defect": false '
-    "ONLY if the exact logo from Image 2 is already accurately printed on Image 1).\n"
-    "3. Provide model_bbox_2d [xmin, ymin, xmax, ymax] (scale 0 to 1000): a TIGHT box "
-    "enclosing ONLY the existing primary target graphic on the garment in Image 1 so the "
-    "replacement stays centered on that exact spot (never include empty side panels, "
-    "unrelated sleeve graphics, stripes, hair, or skin).\n"
-    "4. Write ONE direct imperative edit_prompt:\n"
-    '   "Edit <image1>: Replace ONLY <the target graphic/wordmark on the garment in Image 1> '
-    "with the exact <logo text, emblem shapes, and colors from Image 2>, centered at the exact "
-    "position of the old graphic and warped in 3D perspective to match the angled surface, "
-    "curvature, and foreshortening of the garment back/front (tapering naturally toward the "
-    "receding edge), with realistic matte screen-print texture, fabric grain, folds, and "
-    "shadows matching the garment's existing prints, keeping any overlapping foreground hood, "
-    "collar, hair, or folds cleanly in front of the logo, keeping the garment color and all "
-    "other graphics completely unchanged, without copying any background rectangle from "
-    '<image2>."\n'
-    "Respond ONLY with valid JSON:\n"
-    '{"has_defect": true, "defect_summary": "...", "defects": ['
-    '{"defect_summary": "...", "model_bbox_2d": [xmin, ymin, xmax, ymax], '
-    '"edit_prompt": "Edit <image1>: Replace ONLY ..."}]}'
 )
 
 
@@ -271,7 +198,7 @@ class Qwen3VLInspector:
             ref_box = defect.reference_detail_box
             if reference_type == ReferenceType.LOGO:
                 ref_box = tighten_standalone_logo_box(ref_rgb, ref_box, heuristics=self._heuristics)
-            elif not self._is_erase_defect(defect.edit_prompt) and not has_graphic_contrast(
+            elif defect.action != DefectAction.ERASE and not has_graphic_contrast(
                 ref_rgb, ref_box, heuristics=self._heuristics
             ):
                 located = self._locate_ref_detail_single_image(
@@ -288,6 +215,7 @@ class Qwen3VLInspector:
                     model_target_box=defect.model_target_box,
                     reference_detail_box=ref_box,
                     edit_prompt=defect.edit_prompt,
+                    action=defect.action,
                 )
             )
 
@@ -306,24 +234,7 @@ class Qwen3VLInspector:
     @staticmethod
     def parse_reference_type_json(raw_text: str) -> ReferenceType:
         """Parse standalone-logo vs. full-garment reference classification safely."""
-        match = re.search(r"\{.*\}", raw_text.strip(), flags=re.DOTALL)
-        if not match:
-            LOGGER.warning("Missing JSON in reference classification output: %r", raw_text)
-            return ReferenceType.GARMENT
-        try:
-            data: Any = json.loads(match.group(0))
-        except json.JSONDecodeError as exc:
-            LOGGER.warning("Malformed JSON in reference classification output: %s", exc)
-            return ReferenceType.GARMENT
-        if not isinstance(data, dict):
-            return ReferenceType.GARMENT
-        raw_type = str(data.get("reference_type", "")).strip().lower()
-        if raw_type == ReferenceType.LOGO.value:
-            return ReferenceType.LOGO
-        if raw_type == ReferenceType.GARMENT.value:
-            return ReferenceType.GARMENT
-        LOGGER.warning("Unknown reference_type %r; defaulting to 'garment'.", raw_type)
-        return ReferenceType.GARMENT
+        return parse_reference_type_json(raw_text)
 
     def _classify_reference_type(
         self,
@@ -454,22 +365,7 @@ class Qwen3VLInspector:
     @staticmethod
     def parse_post_check_json(raw_text: str) -> tuple[bool, str]:
         """Parse Qwen3-VL semantic/OCR post-check JSON with strict fail-closed validation."""
-        match = re.search(r"\{.*\}", raw_text.strip(), flags=re.DOTALL)
-        if not match:
-            return False, "Malformed VLM post-check response: missing JSON object."
-        try:
-            data: Any = json.loads(match.group(0))
-        except json.JSONDecodeError as exc:
-            return False, f"Malformed VLM post-check JSON: {exc}"
-        if not isinstance(data, dict):
-            return False, "Malformed VLM post-check JSON: expected object."
-        passed_val = data.get("passed")
-        if not isinstance(passed_val, bool):
-            return False, "Malformed VLM post-check JSON: 'passed' must be a boolean."
-        reason = str(data.get("reason", "")).strip() or (
-            "VLM semantic post-check passed." if passed_val else "VLM semantic post-check failed."
-        )
-        return passed_val, reason
+        return parse_post_check_json(raw_text)
 
     def verify_repaired_detail(
         self,
@@ -564,7 +460,7 @@ class Qwen3VLInspector:
         if (
             reference_type == ReferenceType.GARMENT
             and len(deduped) == 1
-            and not cls._is_erase_defect(deduped[0].edit_prompt)
+            and deduped[0].action != DefectAction.ERASE
         ):
             deduped = cls._split_misplaced_defect_if_shifted(
                 model_rgb, ref_rgb, deduped, heuristics=heuristics
@@ -572,7 +468,7 @@ class Qwen3VLInspector:
         ordered = sorted(
             deduped[:MAX_DEFECTS_PER_IMAGE],
             key=lambda d: (
-                0 if cls._is_erase_defect(d.edit_prompt) else 1,
+                0 if d.action == DefectAction.ERASE else 1,
                 d.model_target_box.y_min,
                 d.model_target_box.x_min,
             ),
@@ -595,12 +491,7 @@ class Qwen3VLInspector:
     @staticmethod
     def _extract_raw_defect_entries(data: dict[str, Any]) -> list[dict[str, Any]]:
         """Normalize either `defects` list schema or legacy top-level defect fields."""
-        raw_list = data.get("defects")
-        if isinstance(raw_list, list):
-            return [item for item in raw_list if isinstance(item, dict)]
-        if data.get("has_defect", True):
-            return [data]
-        return []
+        return extract_raw_defect_entries(data)
 
     @classmethod
     def _parse_single_defect(
@@ -636,144 +527,41 @@ class Qwen3VLInspector:
 
         summary = str(entry.get("defect_summary") or default_summary).strip()
         prompt = cls._normalize_edit_prompt(str(entry.get("edit_prompt", "")), fallback_prompt)
+        action = parse_single_defect_action(entry, prompt)
         return DefectTarget(
             defect_summary=summary,
             model_target_box=m_box,
             reference_detail_box=r_box,
             edit_prompt=prompt,
+            action=action,
         )
 
     @staticmethod
     def _is_erase_defect(edit_prompt: str) -> bool:
         """Return True when the defect only removes/erases a misplaced graphic."""
-        lower = edit_prompt.lower()
-        has_erase = any(tok in lower for tok in ("remove", "erase", "delete"))
-        has_replace_or_add = any(tok in lower for tok in ("replace", "add ", "insert"))
-        return has_erase and not has_replace_or_add
+        return infer_defect_action(edit_prompt) == DefectAction.ERASE
 
     @staticmethod
     def _normalize_edit_prompt(raw_prompt: str, fallback_prompt: str | None) -> str:
         """Enforce unambiguous `Edit <image1>: ... <image2>` instruction format."""
-        cleaned = raw_prompt.strip()
-        if not cleaned:
-            return fallback_prompt or (
-                "Edit <image1>: Replace the hallucinated graphic with the exact "
-                "authentic logo from <image2>, matching <image2> in size and position."
-            )
-        body = (
-            cleaned[len("Edit <image1>:") :].strip()
-            if cleaned.startswith("Edit <image1>:")
-            else cleaned
-        )
-        action_verbs = (
-            "replace",
-            "change",
-            "fix",
-            "restore",
-            "correct",
-            "swap",
-            "add",
-            "remove",
-            "erase",
-            "delete",
-            "insert",
-        )
-        if not any(v in body.lower() for v in action_verbs):
-            body = f"Replace the defective graphic in <image1> with {body}"
-        body = re.sub(
-            r"\bon the (?:viewer's |wearer's )?(?:left|right) (?:chest|thigh|leg|side)\b",
-            "",
-            body,
-            flags=re.IGNORECASE,
-        )
-        body = re.sub(r"\s{2,}", " ", body).strip()
-        formatted = f"Edit <image1>: {body}"
-        if "<image2>" not in formatted:
-            formatted = f"{formatted.rstrip('. ')}, matching <image2> exactly."
-        return formatted
+        return normalize_edit_prompt(raw_prompt, fallback_prompt)
 
     @classmethod
     def _merge_overlapping_defects(cls, defects: list[DefectTarget]) -> list[DefectTarget]:
         """Merge strongly overlapping model defect boxes unless erase vs. non-erase differ."""
-        merged: list[DefectTarget] = []
-        for candidate in defects:
-            cand_erase = cls._is_erase_defect(candidate.edit_prompt)
-            overlap_idx = next(
-                (
-                    i
-                    for i, existing in enumerate(merged)
-                    if cls._is_erase_defect(existing.edit_prompt) == cand_erase
-                    and cls._boxes_overlap_strongly(
-                        existing.model_target_box, candidate.model_target_box
-                    )
-                ),
-                None,
-            )
-            if overlap_idx is None:
-                merged.append(candidate)
-                continue
-            merged[overlap_idx] = cls._combine_defect_pair(merged[overlap_idx], candidate)
-        return merged
+        return merge_overlapping_defects(defects)
 
     @staticmethod
     def _boxes_overlap_strongly(a: NormalizedBox, b: NormalizedBox) -> bool:
-        ix1 = max(a.x_min, b.x_min)
-        iy1 = max(a.y_min, b.y_min)
-        ix2 = min(a.x_max, b.x_max)
-        iy2 = min(a.y_max, b.y_max)
-        if ix2 <= ix1 or iy2 <= iy1:
-            return False
-        inter = (ix2 - ix1) * (iy2 - iy1)
-        area_a = max(1e-9, (a.x_max - a.x_min) * (a.y_max - a.y_min))
-        area_b = max(1e-9, (b.x_max - b.x_min) * (b.y_max - b.y_min))
-        iou = inter / (area_a + area_b - inter)
-        containment = inter / min(area_a, area_b)
-        return iou >= 0.35 or containment >= 0.65
+        return boxes_overlap_strongly(a, b)
 
     @staticmethod
     def _combine_defect_pair(first: DefectTarget, second: DefectTarget) -> DefectTarget:
-        m_union = NormalizedBox(
-            min(first.model_target_box.x_min, second.model_target_box.x_min),
-            min(first.model_target_box.y_min, second.model_target_box.y_min),
-            max(first.model_target_box.x_max, second.model_target_box.x_max),
-            max(first.model_target_box.y_max, second.model_target_box.y_max),
-        )
-        r_union = NormalizedBox(
-            min(first.reference_detail_box.x_min, second.reference_detail_box.x_min),
-            min(first.reference_detail_box.y_min, second.reference_detail_box.y_min),
-            max(first.reference_detail_box.x_max, second.reference_detail_box.x_max),
-            max(first.reference_detail_box.y_max, second.reference_detail_box.y_max),
-        )
-        primary_prompt = (
-            first.edit_prompt
-            if len(first.edit_prompt) >= len(second.edit_prompt)
-            else second.edit_prompt
-        )
-        combined_summary = (
-            first.defect_summary
-            if second.defect_summary in first.defect_summary
-            else f"{first.defect_summary}; {second.defect_summary}"
-        )
-        return DefectTarget(
-            defect_summary=combined_summary,
-            model_target_box=m_union,
-            reference_detail_box=r_union,
-            edit_prompt=primary_prompt,
-        )
+        return combine_defect_pair(first, second)
 
     @staticmethod
     def _parse_box_1000(coords: Any, fallback: NormalizedBox | None) -> NormalizedBox:
-        if isinstance(coords, list) and len(coords) == 4:
-            vals = [float(v) for v in coords]
-            scale = 1000.0 if max(vals) > 1.0 else 1.0
-            x1, y1, x2, y2 = vals[0] / scale, vals[1] / scale, vals[2] / scale, vals[3] / scale
-            xmin, xmax = max(0.0, min(x1, x2)), min(1.0, max(x1, x2))
-            ymin, ymax = max(0.0, min(y1, y2)), min(1.0, max(y1, y2))
-            if xmax - xmin >= 0.02 and ymax - ymin >= 0.02:
-                return NormalizedBox(xmin, ymin, xmax, ymax)
-        if fallback is not None:
-            return fallback
-        return NormalizedBox(0.30, 0.30, 0.70, 0.70)
+        return parse_box_1000(coords, fallback)
 
     # Delegating CV heuristic wrappers preserved for test/caller compatibility
     @staticmethod

@@ -34,7 +34,7 @@ class PixelLockCompositor:
             context_bbox=context_bbox,
         )
 
-        # Resize restored 1024x1024 ROI back to the exact full-res context_bbox dimensions
+        # Resize restored frame/ROI back to the exact full-res context_bbox dimensions
         resized_roi = cv2.resize(
             restored_roi,
             (context_bbox.width, context_bbox.height),

@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from src.models import DefectTarget, HeuristicConfig, NormalizedBox
+from src.models import DefectAction, DefectTarget, HeuristicConfig, NormalizedBox
 
 _DEFAULT_HEURISTICS = HeuristicConfig()
 _BOX_PAD_NORM: Final[float] = 0.025
@@ -465,6 +465,7 @@ def split_misplaced_defect_if_shifted(
             "Edit <image1>: Remove and erase the misplaced logo patch completely, "
             "leaving clean seamless plain garment fabric matching <image2>."
         ),
+        action=DefectAction.ERASE,
     )
 
     raw_w = (true_rx2 - true_rx1) * (mx2 - mx1) / max(0.1, rx2 - rx1) + 0.026
@@ -518,6 +519,7 @@ def split_misplaced_defect_if_shifted(
             "Edit <image1>: Add ONLY the authentic small detail from Image 2 onto this spot, "
             "matching <image2> in size and design."
         ),
+        action=DefectAction.INSERT,
     )
     return [erase_target, insert_target]
 

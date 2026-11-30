@@ -41,6 +41,7 @@ from src.pipeline import (
 )
 from src.verifier import PixelLockVerifier
 from src.vlm_inspector import Qwen3VLInspector, VLMInspectionResult
+from src.vlm_parsing import infer_defect_action
 
 ImageInput = NDArray[np.uint8] | str | Path | None
 
@@ -305,20 +306,10 @@ def _build_no_defect_upload_response(
     """Persist and return clean short-circuit outputs when VLM detects no garment defect."""
     h, w = model_rgb.shape[:2]
     empty_mask = np.zeros((h, w), dtype=np.uint8)
-    total_px = int(h * w)
-    no_defect_metrics = VerificationMetrics(
+    no_defect_metrics = verifier.verify_no_defect(
         case_id=output_stem,
-        passed=True,
-        unmasked_max_abs_diff=0,
-        unmasked_changed_pixels_count=0,
-        unmasked_changed_pixels_pct=0.0,
-        unmasked_psnr=100.0,
-        unmasked_ssim=1.0,
-        masked_mean_abs_diff=0.0,
-        masked_changed_pixels_count=0,
-        total_pixels=total_px,
-        unmasked_pixels=total_px,
-        masked_pixels=0,
+        original_image=model_rgb,
+        final_image=model_rgb,
         backend_used="qwen3_vl_no_defect_short_circuit",
         detection_method=vlm_result.inspector_source,
     )
@@ -462,6 +453,7 @@ def run_custom_upload_ui(
                 model_target_box=model_box,
                 reference_detail_box=ref_box,
                 edit_prompt=effective_prompt,
+                action=infer_defect_action(effective_prompt),
             ),
         )
 
@@ -498,6 +490,7 @@ def run_custom_upload_ui(
         bridge=active_bridge,
         compositor=compositor,
         detection_prefix=detection_prefix,
+        logo_two_pass=cfg.logo_two_pass,
     )
     loc = restoration.localization
     final_img = restoration.final_corrected_rgb
@@ -509,6 +502,7 @@ def run_custom_upload_ui(
         backend_used=restoration.backend_used,
         detection_method=loc.detection_method,
         reference_crop=extract_reference_detail_crop(ref_rgb, loc.ref_detail_bbox),
+        defect_regions=restoration.defect_regions,
     )
     metrics = _maybe_run_upload_post_check(
         cfg=cfg,

@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 from src.models import (
     CaseManifest,
     ConfigurationError,
+    DefectAction,
     LocalizationError,
     LocalizationResult,
     MaskingConfig,
@@ -27,6 +28,7 @@ from src.surface_warp import (
     project_logo_onto_garment_surface,
 )
 from src.vlm_heuristics import sample_four_corner_bg_rgb
+from src.vlm_parsing import infer_defect_action
 
 SUPPORTED_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 REFERENCE_STEM_SUFFIX = "_reference"
@@ -257,13 +259,11 @@ class AutoMasker:
         micro_dilation_px = max(
             2, int(round(ref_dim * min(self._config.mask_dilation_ratio, 0.008)))
         )
-        prompt_lower = manifest.prompt.lower()
-        is_erase_pass = any(tok in prompt_lower for tok in ("remove", "erase", "delete")) and not (
-            any(tok in prompt_lower for tok in ("replace", "add ", "insert"))
+        effective_action = (
+            manifest.action if manifest.action is not None else infer_defect_action(manifest.prompt)
         )
-        is_insert_pass = any(tok in prompt_lower for tok in ("add ", "insert")) and not (
-            any(tok in prompt_lower for tok in ("replace", "remove", "erase", "delete"))
-        )
+        is_erase_pass = effective_action == DefectAction.ERASE
+        is_insert_pass = effective_action == DefectAction.INSERT
         is_micro_target = (
             not is_erase_pass
             and not is_insert_pass
@@ -288,7 +288,7 @@ class AutoMasker:
         full_mask_greyscale = np.clip(np.round(feathered_mask * 255.0), 0, 255).astype(np.uint8)
 
         perspective_skew = (
-            self._estimate_garment_perspective_skew(model_rgb, target_bbox)
+            self.estimate_garment_perspective_skew(model_rgb, target_bbox)
             if manifest.reference_type == ReferenceType.LOGO
             else 0.0
         )
@@ -512,7 +512,7 @@ class AutoMasker:
         return np.asarray(aligned, dtype=np.uint8)
 
     @staticmethod
-    def _estimate_garment_perspective_skew(
+    def estimate_garment_perspective_skew(
         model_rgb: NDArray[np.uint8],
         target_bbox: PixelBBox,
     ) -> float:
