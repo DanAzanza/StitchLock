@@ -352,6 +352,8 @@ def add_pair_to_inbox(
 
 def execute_batch_ui(
     strategy_val: str = MaskingStrategy.AUTO_VISION.value,
+    *,
+    enable_refinement: bool | None = None,
 ) -> tuple[
     str,
     list[tuple[NDArray[np.uint8], str]],
@@ -360,9 +362,15 @@ def execute_batch_ui(
 ]:
     """Run all test cases in batch mode and return status summary + updated thumbnails."""
     base_pipeline = ensure_environment_ready()
+    refinement_cfg = (
+        replace(base_pipeline.config.refinement, enabled=enable_refinement)
+        if enable_refinement is not None
+        else base_pipeline.config.refinement
+    )
     cfg = replace(
         base_pipeline.config,
         masking=replace(base_pipeline.config.masking, strategy=MaskingStrategy(strategy_val)),
+        refinement=refinement_cfg,
     )
     pipeline = GarmentCorrectionPipeline(cfg)
     artifacts = pipeline.run_all_cases()
@@ -384,6 +392,8 @@ def execute_batch_ui(
 def inspect_single_case_ui(
     case_id: str,
     strategy_val: str = MaskingStrategy.AUTO_VISION.value,
+    *,
+    enable_refinement: bool | None = None,
 ) -> tuple[
     NDArray[np.uint8],
     NDArray[np.uint8],
@@ -395,9 +405,15 @@ def inspect_single_case_ui(
     if not case_id:
         raise PipelineError("Please select a look from the Inbox first.")
     base_pipeline = ensure_environment_ready()
+    refinement_cfg = (
+        replace(base_pipeline.config.refinement, enabled=enable_refinement)
+        if enable_refinement is not None
+        else base_pipeline.config.refinement
+    )
     cfg = replace(
         base_pipeline.config,
         masking=replace(base_pipeline.config.masking, strategy=MaskingStrategy(strategy_val)),
+        refinement=refinement_cfg,
     )
     pipeline = GarmentCorrectionPipeline(cfg)
     case_path = resolve_case_path(cfg.test_cases_dir, case_id)

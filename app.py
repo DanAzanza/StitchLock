@@ -113,6 +113,11 @@ def _build_studio_tab(gr: Any, ui_guard: Callable[..., Any]) -> None:
     init_repaired = is_case_repaired(init_orig, init_final, init_met)
     init_shown_final = init_final if init_repaired else None
     init_heat = build_artist_heatmap(init_orig, init_shown_final) if init_repaired else None
+    default_refine = (
+        load_pipeline_config(CONFIG_PATH, base_dir=ROOT_DIR).refinement.enabled
+        if CONFIG_PATH.is_file()
+        else False
+    )
 
     selected_case_state = gr.State(value=first_case)
 
@@ -124,6 +129,10 @@ def _build_studio_tab(gr: Any, ui_guard: Callable[..., Any]) -> None:
                 run_batch_btn = gr.Button(
                     "Run All (Batch)", variant="primary", size="sm", min_width=110
                 )
+            refine_toggle = gr.Checkbox(
+                label="Self-Refine (VLM Critic)",
+                value=default_refine,
+            )
             inbox_gallery = gr.Gallery(
                 value=gallery_with_add_tile(initial_thumbs),
                 show_label=False,
@@ -267,8 +276,12 @@ def _build_studio_tab(gr: Any, ui_guard: Callable[..., Any]) -> None:
     def _close_popup() -> tuple[Any, None, None]:
         return gr.Group(visible=False), None, None
 
-    def _fix_single_case(case_id: str) -> tuple[Any, ...]:
-        inspect_single_case_ui(case_id, MaskingStrategy.AUTO_VISION.value)
+    def _fix_single_case(case_id: str, enable_refinement: bool) -> tuple[Any, ...]:
+        inspect_single_case_ui(
+            case_id,
+            MaskingStrategy.AUTO_VISION.value,
+            enable_refinement=enable_refinement,
+        )
         _, thumbs, _ = get_inbox_overview_data()
         orig, ref, final_img, _, _, met = load_single_case_view_ui(case_id)
         return (
@@ -276,8 +289,13 @@ def _build_studio_tab(gr: Any, ui_guard: Callable[..., Any]) -> None:
             *_workspace_payload(gr, case_id, orig, ref, final_img, met),
         )
 
-    def _run_batch_and_refresh(current_case_id: str | None) -> tuple[Any, ...]:
-        _, _, _, thumbs = execute_batch_ui(MaskingStrategy.AUTO_VISION.value)
+    def _run_batch_and_refresh(
+        current_case_id: str | None, enable_refinement: bool
+    ) -> tuple[Any, ...]:
+        _, _, _, thumbs = execute_batch_ui(
+            MaskingStrategy.AUTO_VISION.value,
+            enable_refinement=enable_refinement,
+        )
         _, _, updated_ids = get_inbox_overview_data()
         target_id = (
             current_case_id
@@ -340,12 +358,12 @@ def _build_studio_tab(gr: Any, ui_guard: Callable[..., Any]) -> None:
         )
     inspect_btn.click(
         fn=ui_guard(_fix_single_case),
-        inputs=[selected_case_state],
+        inputs=[selected_case_state, refine_toggle],
         outputs=[inbox_gallery, *workspace_outputs],
     )
     run_batch_btn.click(
         fn=ui_guard(_run_batch_and_refresh),
-        inputs=[selected_case_state],
+        inputs=[selected_case_state, refine_toggle],
         outputs=[inbox_gallery, *workspace_outputs],
     )
 

@@ -1114,14 +1114,14 @@ def test_agentic_self_refining_retry_loop_succeeds_and_fails_closed(tmp_path: Pa
     Image.fromarray(ref).save(tc_dir / "refine_case_reference.png")
 
     defect = DefectTarget(
-        defect_summary="Chest typo",
+        defect_summary="The text 'KROVX' is misspelled instead of 'KOVA'",
         model_target_box=NormalizedBox(0.18, 0.35, 0.82, 0.62),
         reference_detail_box=NormalizedBox(0.18, 0.35, 0.82, 0.62),
         edit_prompt="Edit <image1>: Replace KROVX with KOVA from <image2>.",
     )
     insp_res = VLMInspectionResult(
         has_defect=True,
-        defect_summary="Chest typo",
+        defect_summary="The text 'KROVX' is misspelled instead of 'KOVA'",
         model_target_box=defect.model_target_box,
         reference_detail_box=defect.reference_detail_box,
         edit_prompt=defect.edit_prompt,
@@ -1133,11 +1133,13 @@ def test_agentic_self_refining_retry_loop_succeeds_and_fails_closed(tmp_path: Pa
         def __init__(self, verdicts: list[VLMCriticVerdict]) -> None:
             self._verdicts = list(verdicts)
             self.critic_calls = 0
+            self.critic_targets: list[str] = []
 
         def inspect_garment_pair(self, *_a: object, **_kw: object) -> VLMInspectionResult:
             return insp_res
 
-        def critique_repaired_detail(self, **_kw: object) -> VLMCriticVerdict:
+        def critique_repaired_detail(self, **kw: object) -> VLMCriticVerdict:
+            self.critic_targets.append(str(kw.get("target_detail", "")))
             idx = min(self.critic_calls, len(self._verdicts) - 1)
             self.critic_calls += 1
             return self._verdicts[idx]
@@ -1286,3 +1288,117 @@ def test_agentic_self_refining_retry_loop_succeeds_and_fails_closed(tmp_path: Pa
     assert offline_art.metrics.to_dict()["status"] == "FAIL"
     assert offline_art.metrics.vlm_post_check_passed is False
     assert len(offline_art.metrics.refinement_history) == 1
+
+    # Negative/Isolation: pre-repair defect complaints must never poison critic focus
+    from src.vlm_parsing import build_neutral_verification_focus
+
+    assert pass_inspector.critic_targets
+    assert all(
+        "KROVX" not in tgt and "misspelled" not in tgt for tgt in pass_inspector.critic_targets
+    )
+    assert build_neutral_verification_focus("hoodie", "Chest 'KOVA' embroidery") == (
+        "Chest 'KOVA' embroidery"
+    )
+    assert (
+        build_neutral_verification_focus("tee", "Hallucinated emblem 'MORVX' instead of 'NORVA'")
+        == "Repaired tee logo, emblem, typography, colors, and placement"
+    )
+
+
+def test_ui_refinement_toggle_propagates_to_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Studio UI single/batch handlers override cfg.refinement.enabled explicitly."""
+    import src.ui_handlers as ui_handlers
+    from src.models import LocalizationResult, VerificationMetrics
+    from src.pipeline import CaseExecutionArtifact
+
+    setup_all_test_cases(tmp_path)
+    base_cfg = replace(
+        load_pipeline_config(ROOT_DIR / "config.yaml", base_dir=ROOT_DIR),
+        test_cases_dir=tmp_path / "test_cases",
+        outputs_dir=tmp_path / "outputs",
+    )
+    recorded_flags: list[bool] = []
+    rgb = np.zeros((32, 32, 3), dtype=np.uint8)
+    box = PixelBBox(6, 6, 12, 12)
+
+    def _make_stub_artifact(case_id: str) -> CaseExecutionArtifact:
+        manifest = CaseManifest(
+            case_id=case_id,
+            title=case_id,
+            garment_category="top",
+            target_detail="logo",
+            prompt="Edit <image1>",
+            model_image_filename=f"{case_id}.png",
+            reference_image_filename=f"{case_id}_reference.png",
+            model_target_box=NormalizedBox(0.2, 0.2, 0.4, 0.4),
+            reference_detail_box=NormalizedBox(0.2, 0.2, 0.4, 0.4),
+        )
+        localization = LocalizationResult(
+            binary_mask=np.zeros((32, 32), dtype=np.uint8),
+            feathered_mask=np.zeros((32, 32), dtype=np.float32),
+            cropped_model_roi=rgb,
+            cropped_product_ref=rgb,
+            cropped_mask_greyscale=np.zeros((32, 32), dtype=np.uint8),
+            context_bbox=box,
+            target_bbox=box,
+            ref_detail_bbox=box,
+            detection_method="stub",
+        )
+        metrics = VerificationMetrics(
+            case_id=case_id,
+            passed=True,
+            unmasked_max_abs_diff=0,
+            unmasked_changed_pixels_count=0,
+            unmasked_changed_pixels_pct=0.0,
+            unmasked_psnr=float("inf"),
+            unmasked_ssim=1.0,
+            masked_mean_abs_diff=5.0,
+            masked_changed_pixels_count=10,
+            total_pixels=1024,
+            unmasked_pixels=900,
+            masked_pixels=124,
+            backend_used="stub",
+            detection_method="stub",
+            masked_reference_similarity=0.85,
+            status=VerificationStatus.PASS,
+        )
+        return CaseExecutionArtifact(
+            manifest=manifest,
+            original_model_rgb=rgb,
+            reference_product_rgb=rgb,
+            localization=localization,
+            restored_roi_rgb=rgb,
+            final_corrected_rgb=rgb,
+            diff_heatmap_rgb=rgb,
+            four_panel_report_rgb=rgb,
+            metrics=metrics,
+            output_case_dir=tmp_path / "outputs",
+            corrected_image_path=tmp_path / "outputs" / f"{case_id}.png",
+            report_image_path=tmp_path / "outputs" / f"{case_id}_rep.png",
+            metrics_json_path=tmp_path / "outputs" / f"{case_id}_met.json",
+        )
+
+    class _RecordingPipeline:
+        def __init__(self, cfg: PipelineConfig) -> None:
+            self.config = cfg
+            recorded_flags.append(cfg.refinement.enabled)
+
+        def run_case(self, case_path: Path) -> CaseExecutionArtifact:
+            return _make_stub_artifact(case_path.stem)
+
+        def run_all_cases(self) -> list[CaseExecutionArtifact]:
+            return [_make_stub_artifact("case_01_kova_zip_jacket")]
+
+    monkeypatch.setattr(
+        ui_handlers, "ensure_environment_ready", lambda: _RecordingPipeline(base_cfg)
+    )
+    monkeypatch.setattr(ui_handlers, "GarmentCorrectionPipeline", _RecordingPipeline)
+
+    recorded_flags.clear()
+    ui_handlers.inspect_single_case_ui("case_01_kova_zip_jacket", enable_refinement=True)
+    ui_handlers.inspect_single_case_ui("case_01_kova_zip_jacket", enable_refinement=False)
+    ui_handlers.execute_batch_ui(enable_refinement=True)
+    ui_handlers.execute_batch_ui(enable_refinement=False)
+    assert recorded_flags == [False, True, False, False, False, True, False, False]
