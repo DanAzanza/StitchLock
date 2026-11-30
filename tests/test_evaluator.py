@@ -11,6 +11,9 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 from src.evaluator import (
+    CaseEvalResult,
+    EvalReport,
+    EvalSummary,
     compare_against_baseline,
     compute_template_ncc,
     evaluate_directory,
@@ -408,3 +411,72 @@ def test_evaluator_fallback_paths_and_ratchet_regressions(tmp_path: Path) -> Non
         )
         == 2
     )
+
+
+def test_checked_in_eval_baseline_schema_and_self_ratchet() -> None:
+    """Verify docs/eval_baseline.json conforms to schema and passes baseline self-ratchet."""
+    baseline_path = ROOT_DIR / "docs" / "eval_baseline.json"
+    assert baseline_path.is_file()
+    raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    summary_raw = raw["summary"]
+    cases_raw = raw["cases"]
+    assert isinstance(cases_raw, list) and len(cases_raw) >= 7
+    assert summary_raw["passed_cases"] == summary_raw["evaluated_cases"]
+    assert summary_raw["pixel_locked_cases"] == summary_raw["evaluated_cases"]
+
+    cases = tuple(
+        CaseEvalResult(
+            case_id=str(c["case_id"]),
+            status=VerificationStatus(str(c["status"])),
+            passed=bool(c["passed"]),
+            pixel_locked=bool(c["pixel_locked"]),
+            unmasked_max_abs_diff=int(c["unmasked_max_abs_diff"]),
+            unmasked_ssim=float(c["unmasked_ssim"]),
+            defect_count=int(c["defect_count"]),
+            before_similarity=(
+                float(c["before_similarity"]) if c["before_similarity"] is not None else None
+            ),
+            after_similarity=(
+                float(c["after_similarity"]) if c["after_similarity"] is not None else None
+            ),
+            similarity_delta=(
+                float(c["similarity_delta"]) if c["similarity_delta"] is not None else None
+            ),
+            per_defect_similarities=tuple(float(x) for x in c.get("per_defect_similarities", [])),
+            template_ncc=(float(c["template_ncc"]) if c.get("template_ncc") is not None else None),
+        )
+        for c in cases_raw
+    )
+    summary = EvalSummary(
+        total_discovered=int(summary_raw["total_discovered"]),
+        evaluated_cases=int(summary_raw["evaluated_cases"]),
+        missing_outputs=tuple(str(x) for x in summary_raw.get("missing_outputs", [])),
+        passed_cases=int(summary_raw["passed_cases"]),
+        pixel_locked_cases=int(summary_raw["pixel_locked_cases"]),
+        pass_rate=float(summary_raw["pass_rate"]),
+        pixel_lock_rate=float(summary_raw["pixel_lock_rate"]),
+        mean_after_similarity=(
+            float(summary_raw["mean_after_similarity"])
+            if summary_raw.get("mean_after_similarity") is not None
+            else None
+        ),
+        min_after_similarity=(
+            float(summary_raw["min_after_similarity"])
+            if summary_raw.get("min_after_similarity") is not None
+            else None
+        ),
+        mean_similarity_delta=(
+            float(summary_raw["mean_similarity_delta"])
+            if summary_raw.get("mean_similarity_delta") is not None
+            else None
+        ),
+        mean_template_ncc=(
+            float(summary_raw["mean_template_ncc"])
+            if summary_raw.get("mean_template_ncc") is not None
+            else None
+        ),
+    )
+    ratchet = compare_against_baseline(EvalReport(summary=summary, cases=cases), raw)
+    assert ratchet.passed is True
+    assert ratchet.regressions == ()

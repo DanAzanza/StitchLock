@@ -1,0 +1,130 @@
+{
+  "summary": {
+    "total_discovered": 7,
+    "evaluated_cases": 7,
+    "missing_outputs": [],
+    "passed_cases": 7,
+    "pixel_locked_cases": 7,
+    "pass_rate": 1.0,
+    "pixel_lock_rate": 1.0,
+    "mean_after_similarity": 0.3331,
+    "min_after_similarity": 0.2176,
+    "mean_similarity_delta": 0.0038,
+    "mean_template_ncc": 0.0201
+  },
+  "cases": [
+    {
+      "case_id": "burgundy_quarter_zip",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.3948,
+      "after_similarity": 0.3946,
+      "similarity_delta": -0.0002,
+      "per_defect_similarities": [
+        0.3946
+      ],
+      "template_ncc": 0.0422
+    },
+    {
+      "case_id": "cobalt_oversized_tee",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.3803,
+      "after_similarity": 0.3888,
+      "similarity_delta": 0.0085,
+      "per_defect_similarities": [
+        0.3888
+      ],
+      "template_ncc": 0.064
+    },
+    {
+      "case_id": "cream_crewneck",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.3469,
+      "after_similarity": 0.3452,
+      "similarity_delta": -0.0017,
+      "per_defect_similarities": [
+        0.3452
+      ],
+      "template_ncc": 0.0683
+    },
+    {
+      "case_id": "draped_hoodie_nexora",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.2273,
+      "after_similarity": 0.2176,
+      "similarity_delta": -0.0097,
+      "per_defect_similarities": [
+        0.2176
+      ],
+      "template_ncc": -0.037
+    },
+    {
+      "case_id": "ember_hoodie",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.37,
+      "after_similarity": 0.3654,
+      "similarity_delta": -0.0046,
+      "per_defect_similarities": [
+        0.3654
+      ],
+      "template_ncc": 0.0933
+    },
+    {
+      "case_id": "kova_zip_jacket",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 1,
+      "before_similarity": 0.2638,
+      "after_similarity": 0.271,
+      "similarity_delta": 0.0072,
+      "per_defect_similarities": [
+        0.271
+      ],
+      "template_ncc": 0.0141
+    },
+    {
+      "case_id": "sage_sweatpant",
+      "status": "PASS",
+      "passed": true,
+      "pixel_locked": true,
+      "unmasked_max_abs_diff": 0,
+      "unmasked_ssim": 1.0,
+      "defect_count": 2,
+      "before_similarity": 0.3221,
+      "after_similarity": 0.3491,
+      "similarity_delta": 0.027,
+      "per_defect_similarities": [
+        0.3709,
+        0.3491
+      ],
+      "template_ncc": -0.1041
+    }
+  ]
+}
