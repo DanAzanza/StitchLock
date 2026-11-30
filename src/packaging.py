@@ -10,11 +10,13 @@ import os
 import re
 import sys
 import time
+import tomllib
 import zipfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
+import src
 from src.models import resolve_safe_path
 
 LOGGER = logging.getLogger("garment_fix.packaging")
@@ -276,14 +278,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def resolve_default_version(repo_root: Path) -> str:
-    """Read version from pyproject.toml as fallback."""
+    """Read version from pyproject.toml with fallback to src.__version__."""
     pyproject_path = repo_root / "pyproject.toml"
     if pyproject_path.is_file():
-        content = pyproject_path.read_text(encoding="utf-8")
-        match = re.search(r'version\s*=\s*["\']([^"\']+)["\']', content)
-        if match:
-            return match.group(1)
-    return "1.1.2"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        project = data.get("project")
+        if isinstance(project, dict) and isinstance(project.get("version"), str):
+            return project["version"]
+    return src.__version__
 
 
 def main(argv: Sequence[str] | None = None) -> int:

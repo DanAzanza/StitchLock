@@ -3,7 +3,7 @@
 **Automated E-Commerce Garment Detail Correction Pipeline with Strict Unmasked RGB Pixel-Lock Verification**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/)
-[![Release v1.1.2](https://img.shields.io/badge/release-v1.1.2-emerald.svg)](https://github.com/DanAzanza/StitchLock/releases)
+[![Latest Release](https://img.shields.io/github/v/release/DanAzanza/StitchLock?color=10b981)](https://github.com/DanAzanza/StitchLock/releases)
 [![CI Quality Gate](https://github.com/DanAzanza/StitchLock/actions/workflows/ci.yml/badge.svg)](https://github.com/DanAzanza/StitchLock/actions/workflows/ci.yml)
 [![ComfyUI API](https://img.shields.io/badge/ComfyUI-REST%20%2F%20WebSocket-orange.svg)](workflows/qwen_2_1_edit_api.json)
 [![Architecture: DiT](https://img.shields.io/badge/Model-Qwen--Image%202.1%20Edit-purple.svg)](.agents/PROJECT.md)
@@ -19,11 +19,12 @@ When generating On-Model lookbook imagery from e-commerce product packshots, gen
 
 Passing the entire image through another diffusion pass degrades skin texture, alters facial identity, and shifts background pixels due to lossy VAE encode/decode cycles.
 
-**StitchLocker (`garment-fix-pipeline`)** solves this with **zero manual intervention**:
-1. **Stage 0 — Qwen3-VL-8B Multi-Defect Inspector & Visual Grounding (`src/vlm_inspector.py` & `src/vlm_heuristics.py`)**: Uses ComfyUI's built-in `TextGenerateV2` node on the shared `qwen3vl_8b_int8_convrot.safetensors` checkpoint (0 MB extra VRAM) to classify whether `<image2>` is a full-garment packshot or standalone logo (`ReferenceType.GARMENT` / `LOGO`), verify defects (`has_defect`), localize separated defects (`model_bbox_2d` & `ref_bbox_2d`, with overlap deduplication, border-connected backdrop segmentation, dynamic garment-relative 3×3 micro-emblem scanning, and solo-image contrast re-grounding), and generate imperative `edit_prompt`s.
-2. **Stage 1 — Full-Frame Masking, Reference Alignment & 2.5D Cloth Surface Warp (`src/auto_masker.py` & `src/surface_warp.py`)**: Builds a resolution-relative, interior-feathered full-image mask around each localized defect while preserving native On-Model resolution/aspect ratio, aligning full Product Reference garments per defect or estimating 2.5D garment curvature, baseline slope, cloth-fold displacement, and irradiance relighting for standalone logo references.
-3. **Stage 2 — Sequential Multi-Defect & 2-Pass Logo Qwen-Image 2.1 Edit (`src/comfy_client.py` & `src/pipeline.py`)**: Executes the headless **ComfyUI Qwen-Image 2.1 (`ImageScaleToTotalPixels` + `TextEncodeQwenImage21` + `VAEEncode` + `SetLatentNoiseMask`)** workflow per defect (or a 2-pass **ERASE `denoise=1.0` → 2.5D Surface Pre-Composite → HARMONIZE `denoise=0.48`** loop for standalone logos) on full native-aspect frames scaled to ~1.0 MP inside ComfyUI to integrate logos naturally with folds and shading while anchoring unmasked pose and fabric.
-4. **Stage 3 & 4 — Strict Pixel-Lock Compositor & Automated Verification Gate (`src/compositor.py` & `src/verifier.py`)**: Composites each repaired region using perimeter VAE color-shift compensation and interior distance-transform feathering, then enforces a hard NumPy pixel lock outside the union mask in the decoded 8-bit RGB buffer (`unmasked_max_abs_diff == 0`, 2D Gaussian-windowed `unmasked_ssim == 1.0000`), verifies masked-region non-degeneracy and calibrated `128×128` salient-cropped reference similarity (`masked_reference_similarity`), supports opt-in fail-closed VLM post-checks (`enable_vlm_post_check`), preserves source ICC color profiles and RGBA alpha channels on lossless PNG export, and renders a 4-panel visual report.
+**StitchLocker (`garment-fix-pipeline`)** localizes and repairs defective garment details automatically:
+1. **Stage 0 — Defect Inspection & Grounding (`src/vlm_inspector.py`, `src/vlm_parsing.py`, `src/vlm_heuristics.py`)**: Runs `Qwen3-VL-8B` via ComfyUI (`TextGenerateV2`, 0 MB extra VRAM) to classify full-garment vs. standalone-logo references, verify defects (`has_defect`), localize separated defects with explicit `DefectAction` (`replace`, `erase`, `insert`), and refine boxes via CV heuristics.
+2. **Stage 1 — Full-Frame Masking & 2.5D Surface Warp (`src/auto_masker.py`, `src/surface_warp.py`)**: Builds resolution-relative, interior-feathered masks at native aspect ratio, aligns garment references per defect, or projects standalone logos onto curved cloth with fold displacement and relighting.
+3. **Stage 2 — Sequential & 2-Pass Restoration (`src/comfy_client.py`, `src/restoration.py`)**: Executes headless ComfyUI `Qwen-Image 2.1` edits per defect—or a configurable 2-pass **Erase -> 2.5D Pre-Composite -> Harmonize** loop (`logo_two_pass` in `config.yaml`) for standalone logos.
+4. **Stage 3 & 4 — Pixel-Lock Compositing & Multi-Defect Verification (`src/compositor.py`, `src/verifier.py`)**: Enforces a hard NumPy RGB lock outside the union mask (`unmasked_max_abs_diff == 0`, 2D Gaussian `unmasked_ssim == 1.0000`), scores **each** defect individually against its reference crop (`per_defect_similarities` & `masked_reference_similarity`), supports opt-in fail-closed VLM post-checks (`enable_vlm_post_check`), preserves ICC/RGBA metadata, and exports a 4-panel report.
+5. **Reproducible Evaluation & Ratchet (`src/evaluator.py`, `scripts/evaluate.py`)**: Computes offline before/after reference similarity deltas, normalized template NCC, and baseline regression checks across local or holdout output directories.
 
 ---
 
@@ -107,8 +108,8 @@ StitchLocker/
 │   ├── ci.yml                          # Multi-OS (Ubuntu & Windows) & Python 3.11/3.12 CI Quality Gate
 │   └── release.yml                     # Tag-triggered GitHub Release builder & checksum uploader
 ├── config.yaml                         # Centralized pipeline, masking, ComfyUI, verification & heuristic config
-├── pyproject.toml                      # Project metadata, dependencies, Ruff, Pyright & Pytest config
-├── requirements.txt                    # Runtime, Studio UI & CI dependencies
+├── pyproject.toml                      # Single source of truth for version, dependencies, Ruff, Pyright & Pytest
+├── requirements.txt                    # Thin editable install shim (`-e .[ui,dev]`) referencing pyproject.toml
 ├── install.bat                         # Windows 1-Click venv installer & CI self-test runner
 ├── install.sh                          # Linux/macOS 1-Click venv installer & CI self-test runner
 ├── run_pipeline.bat                    # Windows 1-Click Artist Studio UI launcher (auto ComfyUI lifecycle)
@@ -122,19 +123,23 @@ StitchLocker/
 │   ├── qwen3_vl_inspector_api.json     # ComfyUI API graph for Qwen3-VL-8B defect detection
 │   └── qwen_2_1_edit_api.json          # 14-node ComfyUI graph (ImageScaleToTotalPixels + TextEncodeQwenImage21 + SetLatentNoiseMask)
 ├── scripts/
+│   ├── evaluate.py                     # Offline evaluation harness & baseline ratchet CLI
 │   ├── run_ci_locally.py               # Local CI Quality Gate runner (Ruff + Formatter + Pyright + Pytest)
 │   └── package_release.py              # Standalone release zip & SHA256SUMS.txt archive builder
 ├── src/
 │   ├── models.py                       # Immutable domain dataclasses, config loader & path safety guards
+│   ├── vlm_parsing.py                  # Pure Qwen3-VL prompt templates, JSON parsing & defect action inference
 │   ├── vlm_heuristics.py               # Configurable CV box refinement, 3x3 garment scan & shift-splitting heuristics
 │   ├── vlm_inspector.py                # Stage 0: Qwen3-VL-8B defect inspection, grounding & opt-in post-check
 │   ├── auto_masker.py                  # Stage 1: Full-frame mask & reference alignment engine
 │   ├── surface_warp.py                 # 2.5D torso cylinder wrap, slope fit, fold displacement & relighting
 │   ├── comfy_client.py                 # Stage 2: Shared headless ComfyUI WebSocket/HTTP transport & Edit bridge
 │   ├── comfy_launcher.py               # Thread-safe ComfyServerManager for ComfyUI Desktop/standalone startup & cleanup
+│   ├── restoration.py                  # Sequential multi-defect & 2-pass standalone logo restoration strategy
 │   ├── compositor.py                   # Stage 3: Lanczos stitching & strict NumPy pixel-lock compositor
 │   ├── fixtures.py                     # Deterministic procedural test case fixture generator
 │   ├── verifier.py                     # Stage 4: 2D SSIM, Sobel edge-NCC similarity, Pixel-Lock gate & 4-panel renderer
+│   ├── evaluator.py                    # Offline evaluation metrics, similarity deltas & baseline ratchet
 │   ├── metadata.py                     # Zero-recompression PNG tEXt provenance chunk processor (IDAT-preserving)
 │   ├── housekeeper.py                  # Safe local ComfyUI intermediate asset cleanup with NTFS lock retries
 │   ├── ui_handlers.py                  # Inbox, batch & BrowserSessionLifecycle handlers for Gradio Studio
@@ -143,7 +148,7 @@ StitchLocker/
 │   ├── ci.py                           # Multi-stage local CI verification orchestrator
 │   ├── packaging.py                    # Deterministic zip & SHA-256 release packaging engine
 │   └── pipeline.py                     # End-to-end orchestrator with shared VLM post-check & atomic .part writes
-├── test_cases/                         # 6 synthetic lookbook/packshot pairs (12 PNGs: kova, sage, ember, cobalt, cream, burgundy)
+├── test_cases/                         # Synthetic lookbook/packshot pairs (`<name>.png` + `<name>_reference.png`)
 ├── outputs/
 │   ├── <name>.png                      # Repaired final images matching input case filenames (gitignored locally)
 │   └── _reports/                       # 4-panel verification PNGs, diff heatmaps (`_diff_heatmap_x4.png`) & JSONs
@@ -151,7 +156,8 @@ StitchLocker/
     ├── test_core_and_masker.py         # Models, config, case discovery, AutoMasker & ICC/RGBA round-trip tests
     ├── test_comfy_and_vlm.py           # ComfyUI bridge, VLM parsing, heuristics, housekeeper & ComfyServerManager tests
     ├── test_pipeline_and_ui.py         # Compositor, 2D SSIM verifier, metadata, pipeline & Studio UI tests
-    ├── test_verifier_and_post_check.py # Typography SSIM/Sobel discrimination & fail-closed VLM post-check tests
+    ├── test_verifier_and_post_check.py # Typography SSIM/Sobel discrimination, boundary & fail-closed VLM post-check tests
+    ├── test_evaluator.py               # Evaluation harness, before/after delta & baseline ratchet tests
     ├── test_packaging.py               # Release archive, SHA-256 checksum & version alignment tests
     └── test_generalization.py          # 10-case holdout generalization + real studio asset verification suite
 ```
@@ -218,8 +224,8 @@ We enforce unmasked preservation and masked-region quality through three complem
 
 ### Option B: CLI Commands
 ```bash
-# 1. Install dependencies
-pip install -r requirements.txt
+# 1. Install dependencies (from pyproject.toml)
+pip install -e ".[ui,dev]"
 
 # 2. Generate synthetic sample test cases (or drop flat `<name>.png` + `<name>_reference.png` pairs into test_cases/)
 python setup_test_cases.py
@@ -227,9 +233,12 @@ python setup_test_cases.py
 # 3. Execute zero-touch batch pipeline (requires live ComfyUI on :8000/:8188; fails fast if offline)
 python run_batch.py
 
-# 4. Launch interactive Artist Studio UI (auto-opens http://127.0.0.1:7860 in browser)
+# 4. Evaluate saved outputs and check against an optional baseline ratchet
+python scripts/evaluate.py
+
+# 5. Launch interactive Artist Studio UI (auto-opens http://127.0.0.1:7860 in browser)
 python app.py
 
-# 5. Run full local CI Quality Gate (Ruff linter + formatter + Pyright + Pytest on Windows/Linux parity)
+# 6. Run full local CI Quality Gate (Ruff linter + formatter + Pyright + Pytest on Windows/Linux parity)
 python scripts/run_ci_locally.py
 ```

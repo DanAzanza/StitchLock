@@ -257,7 +257,7 @@ def test_version_alignment_cli_and_release_workflow(
     ]["version"]
     assert src.__version__ == pyproject_ver
     assert resolve_default_version(REPO_ROOT) == pyproject_ver
-    assert resolve_default_version(tmp_path) == "1.1.2"
+    assert resolve_default_version(tmp_path) == src.__version__
 
     args = parse_args(["--version", "v1.0.0", "--verbose", "--output-dir", "custom_dist"])
     assert args.version == "v1.0.0"
@@ -300,3 +300,13 @@ def test_release_workflow_check_skips_when_absent(
     )
     with pytest.raises(pytest.skip.Exception, match="Release workflow"):
         test_version_alignment_cli_and_release_workflow(tmp_path, monkeypatch)
+
+
+def test_readme_uses_dynamic_release_badge() -> None:
+    """Verify README uses a dynamic GitHub release badge instead of a hardcoded version."""
+    pyproject_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+        "project"
+    ]["version"]
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "img.shields.io/github/v/release/DanAzanza/StitchLock" in readme_text
+    assert f"Release v{pyproject_ver}" not in readme_text
