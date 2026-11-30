@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -18,7 +19,9 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from src.comfy_launcher import ensure_comfyui_server, probe_candidate_servers
-from src.models import ComfyConfig, ComfyExecutionError
+from src.models import ComfyCapabilities, ComfyConfig, ComfyExecutionError
+
+LOGGER = logging.getLogger("garment_fix.comfy_client")
 
 _TRANSPORT_ERRORS = (
     requests.RequestException,
@@ -161,13 +164,69 @@ def execute_comfy_prompt(
     return fetch_prompt_history(server_url, prompt_id)
 
 
-class ComfyQwenBridge:
-    """Headless ComfyUI API client for Qwen-Image 2.1 Edit."""
+def probe_server_capabilities(server_url: str, timeout_s: float = 5.0) -> ComfyCapabilities:
+    """Query ComfyUI /object_info to discover installed Core Vision & Diffusion nodes."""
+    try:
+        resp = requests.get(f"{server_url}/object_info", timeout=timeout_s)
+        resp.raise_for_status()
+        payload: Any = resp.json()
+    except _TRANSPORT_ERRORS:
+        return ComfyCapabilities()
 
-    def __init__(self, config: ComfyConfig, workflow_path: Path) -> None:
+    if not isinstance(payload, dict):
+        return ComfyCapabilities()
+
+    has_diff = "DifferentialDiffusion" in payload
+    has_da3 = "DA3Inference" in payload and "LoadDA3Model" in payload
+    has_sam3 = "SAM3_Detect" in payload
+    has_biref = False
+    if "RemoveBackground" in payload and "LoadBackgroundRemovalModel" in payload:
+        has_biref = _has_nonempty_node_option(
+            payload["LoadBackgroundRemovalModel"], "bg_removal_name"
+        )
+    return ComfyCapabilities(
+        has_differential_diffusion=has_diff,
+        has_birefnet=has_biref,
+        has_depth_anything_3=has_da3,
+        has_sam3=has_sam3,
+    )
+
+
+def _has_nonempty_node_option(node_schema: Any, field_name: str) -> bool:
+    if not isinstance(node_schema, dict):
+        return True
+    input_section = node_schema.get("input")
+    if not isinstance(input_section, dict):
+        return True
+    required = input_section.get("required")
+    if not isinstance(required, dict) or field_name not in required:
+        return True
+    choices = required[field_name]
+    if isinstance(choices, list) and choices and isinstance(choices[0], list):
+        return len(choices[0]) > 0
+    return True
+
+
+class ComfyQwenBridge:
+    """Headless ComfyUI API client for Qwen-Image 2.1 Edit and BiRefNet Silhouette."""
+
+    def __init__(
+        self,
+        config: ComfyConfig,
+        workflow_path: Path,
+        birefnet_workflow_path: Path | None = None,
+    ) -> None:
         self._config = config
         self._workflow_path = workflow_path
         self._workflow_template = self._load_workflow_template(workflow_path)
+        self._birefnet_workflow_path = birefnet_workflow_path or (
+            workflow_path.parent / "birefnet_silhouette_api.json"
+        )
+        self._birefnet_template: dict[str, Any] | None = (
+            self._load_workflow_template(self._birefnet_workflow_path)
+            if self._birefnet_workflow_path.is_file()
+            else None
+        )
 
     @staticmethod
     def _load_workflow_template(workflow_path: Path) -> dict[str, Any]:
@@ -204,6 +263,7 @@ class ComfyQwenBridge:
         case_id: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> tuple[NDArray[np.uint8], str]:
         """Restore the garment detail ROI via live ComfyUI Qwen-Image 2.1 Edit.
 
@@ -229,8 +289,90 @@ class ComfyQwenBridge:
             prompt=prompt,
             case_id=case_id,
             denoise_override=denoise_override,
+            seed_override=seed_override,
         )
         return restored, f"comfyui_qwen_2_1 ({active_server})"
+
+    def extract_subject_silhouette(
+        self,
+        image_rgb: NDArray[np.uint8],
+        case_id: str,
+        *,
+        server_url: str | None = None,
+    ) -> NDArray[np.uint8] | None:
+        """Extract a foreground garment silhouette via ComfyUI's built-in BiRefNet node.
+
+        Returns a (H, W) uint8 mask in [0..255], or None gracefully when offline or unsupported.
+        """
+        if self._birefnet_template is None:
+            return None
+        if image_rgb.ndim != 3 or image_rgb.shape[2] != 3:
+            return None
+
+        active_server = server_url or self._probe_live_server()
+        if active_server is None:
+            return None
+
+        caps = probe_server_capabilities(active_server)
+        if not caps.has_birefnet:
+            return None
+
+        try:
+            run_token = uuid.uuid4().hex[:8]
+            uploaded_name = upload_png_bytes(
+                active_server, f"biref_{case_id}_{run_token}.png", encode_png_rgb(image_rgb)
+            )
+            workflow = self.build_birefnet_payload(
+                uploaded_image_name=uploaded_name,
+                output_prefix=f"biref_mask_{case_id}",
+            )
+            outputs = execute_comfy_prompt(
+                server_url=active_server,
+                workflow=workflow,
+                timeout_s=self._config.timeout_seconds,
+                case_id=f"{case_id}_birefnet",
+            )
+            mask_rgb = self._download_output_image(
+                server_url=active_server,
+                outputs=outputs,
+                target_size=(image_rgb.shape[1], image_rgb.shape[0]),
+                case_id=f"{case_id}_birefnet",
+            )
+            return np.asarray(mask_rgb[:, :, 0], dtype=np.uint8)
+        except (ComfyExecutionError, *_TRANSPORT_ERRORS) as exc:
+            LOGGER.warning(
+                "BiRefNet silhouette extraction unavailable for '%s'; using fallback: %s",
+                case_id,
+                exc,
+            )
+            return None
+
+    def build_birefnet_payload(
+        self,
+        uploaded_image_name: str,
+        output_prefix: str,
+    ) -> dict[str, Any]:
+        """Inject uploaded image, BiRefNet model, and prefix into silhouette workflow JSON."""
+        if self._birefnet_template is None:
+            raise ComfyExecutionError(
+                f"BiRefNet workflow template not found: {self._birefnet_workflow_path}"
+            )
+        workflow = copy.deepcopy(self._birefnet_template)
+        replacements = {
+            "{{INPUT_IMAGE}}": uploaded_image_name,
+            "{{BIREFNET_MODEL}}": self._config.birefnet_model_name,
+            "{{OUTPUT_PREFIX}}": output_prefix,
+        }
+        for node in workflow.values():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs", {})
+            if not isinstance(inputs, dict):
+                continue
+            for key, val in list(inputs.items()):
+                if isinstance(val, str) and val in replacements:
+                    inputs[key] = replacements[val]
+        return workflow
 
     @staticmethod
     def _validate_inputs(
@@ -262,6 +404,7 @@ class ComfyQwenBridge:
         output_prefix: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> dict[str, Any]:
         """Inject uploaded asset filenames, prompt, and sampler parameters into workflow JSON."""
         workflow = copy.deepcopy(self._workflow_template)
@@ -273,7 +416,10 @@ class ComfyQwenBridge:
             "{{OUTPUT_PREFIX}}": output_prefix,
         }
 
-        for node in workflow.values():
+        diff_strength = float(self._config.differential_diffusion_strength)
+        disabled_diff_nodes: dict[str, Any] = {}
+
+        for node_id, node in list(workflow.items()):
             if not isinstance(node, dict):
                 continue
             inputs = node.get("inputs", {})
@@ -283,13 +429,33 @@ class ComfyQwenBridge:
                 if isinstance(val, str) and val in replacements:
                     inputs[key] = replacements[val]
 
-            if node.get("class_type") == "KSampler":
-                inputs["seed"] = self._config.seed
+            class_type = node.get("class_type")
+            if class_type == "DifferentialDiffusion":
+                if diff_strength > 0.0:
+                    inputs["strength"] = diff_strength
+                else:
+                    disabled_diff_nodes[node_id] = inputs.get("model", ["3", 0])
+                    workflow.pop(node_id, None)
+            elif class_type == "KSampler":
+                inputs["seed"] = self._config.seed if seed_override is None else int(seed_override)
                 inputs["steps"] = self._config.steps
                 inputs["cfg"] = self._config.cfg
                 inputs["denoise"] = (
                     self._config.denoise if denoise_override is None else float(denoise_override)
                 )
+
+        if disabled_diff_nodes:
+            for node in workflow.values():
+                if not isinstance(node, dict) or node.get("class_type") != "KSampler":
+                    continue
+                k_inputs = node.get("inputs", {})
+                model_link = k_inputs.get("model")
+                if (
+                    isinstance(model_link, list)
+                    and model_link
+                    and model_link[0] in disabled_diff_nodes
+                ):
+                    k_inputs["model"] = disabled_diff_nodes[model_link[0]]
 
         return workflow
 
@@ -303,6 +469,7 @@ class ComfyQwenBridge:
         case_id: str,
         *,
         denoise_override: float | None = None,
+        seed_override: int | None = None,
     ) -> NDArray[np.uint8]:
         """Execute pure Qwen-Image 2.1 Edit on full On-Model, full Product Ref, and mask."""
         run_token = uuid.uuid4().hex[:8]
@@ -325,6 +492,7 @@ class ComfyQwenBridge:
             prompt=prompt,
             output_prefix=f"garment_fix_{case_id}",
             denoise_override=denoise_override,
+            seed_override=seed_override,
         )
         outputs = execute_comfy_prompt(
             server_url=server_url,

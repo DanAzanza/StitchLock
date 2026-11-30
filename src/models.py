@@ -69,6 +69,18 @@ class VerificationStatus(StrEnum):
     NO_DEFECT = "NO_DEFECT"
 
 
+class CriticIssueType(StrEnum):
+    """Structured failure classification emitted by Qwen3-VL critic."""
+
+    OK = "ok"
+    TYPOGRAPHY = "typography"
+    SCALE = "scale"
+    REMNANT = "remnant"
+    COLOR_LIGHTING = "color_lighting"
+    ALIGNMENT = "alignment"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class NormalizedBox:
     """Normalized bounding box [x_min, y_min, x_max, y_max] in [0.0, 1.0]."""
@@ -190,6 +202,75 @@ class ComfyConfig:
     cfg: float = 1.0
     denoise: float = 1.0
     auto_launch: bool = False
+    differential_diffusion_strength: float = 1.0
+    birefnet_model_name: str = "birefnet.safetensors"
+
+
+@dataclass(frozen=True)
+class ComfyCapabilities:
+    """Live ComfyUI server node/model capabilities probed via /object_info."""
+
+    has_differential_diffusion: bool = False
+    has_birefnet: bool = False
+    has_depth_anything_3: bool = False
+    has_sam3: bool = False
+
+
+@dataclass(frozen=True)
+class VLMCriticVerdict:
+    """Structured diagnosis returned by Qwen3-VL post-repair critic."""
+
+    passed: bool
+    issue_type: CriticIssueType
+    reason: str
+    corrective_instruction: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "passed": self.passed,
+            "issue_type": self.issue_type.value,
+            "reason": self.reason,
+            "corrective_instruction": self.corrective_instruction,
+        }
+
+
+@dataclass(frozen=True)
+class RefinementAttempt:
+    """Telemetry record for one iteration of the self-refining retry loop."""
+
+    attempt: int
+    seed: int
+    denoise: float | None
+    prompt: str
+    masked_similarity: float | None
+    critic_passed: bool | None
+    issue_type: str | None
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attempt": self.attempt,
+            "seed": self.seed,
+            "denoise": self.denoise,
+            "prompt": self.prompt,
+            "masked_similarity": (
+                round(self.masked_similarity, 4) if self.masked_similarity is not None else None
+            ),
+            "critic_passed": self.critic_passed,
+            "issue_type": self.issue_type,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class RefinementConfig:
+    """Configuration for the agentic Qwen3-VL self-refining retry loop."""
+
+    enabled: bool = False
+    max_retries: int = 2
+    seed_stride: int = 1000
+    typography_denoise: float = 1.0
+    lighting_denoise: float = 0.65
 
 
 @dataclass(frozen=True)
@@ -249,6 +330,8 @@ class PipelineConfig:
     inspector_workflow_path: Path | None = None
     heuristics: HeuristicConfig = field(default_factory=HeuristicConfig)
     logo_two_pass: LogoTwoPassConfig = field(default_factory=LogoTwoPassConfig)
+    refinement: RefinementConfig = field(default_factory=RefinementConfig)
+    birefnet_workflow_path: Path | None = None
 
     @property
     def resolved_inspector_workflow_path(self) -> Path:
@@ -256,6 +339,13 @@ class PipelineConfig:
         if self.inspector_workflow_path is not None:
             return self.inspector_workflow_path
         return self.workflow_path.parent / "qwen3_vl_inspector_api.json"
+
+    @property
+    def resolved_birefnet_workflow_path(self) -> Path:
+        """Return configured BiRefNet workflow path or default next to edit workflow."""
+        if self.birefnet_workflow_path is not None:
+            return self.birefnet_workflow_path
+        return self.workflow_path.parent / "birefnet_silhouette_api.json"
 
 
 @dataclass(frozen=True)
@@ -297,6 +387,7 @@ class VerificationMetrics:
     per_defect_similarities: tuple[float, ...] = ()
     status: VerificationStatus | None = None
     vlm_post_check_passed: bool | None = None
+    refinement_history: tuple[RefinementAttempt, ...] = ()
 
     @property
     def resolved_status(self) -> VerificationStatus:
@@ -335,6 +426,8 @@ class VerificationMetrics:
             ]
         if self.vlm_post_check_passed is not None:
             payload["vlm_post_check_passed"] = self.vlm_post_check_passed
+        if self.refinement_history:
+            payload["refinement_history"] = [item.to_dict() for item in self.refinement_history]
         return payload
 
 
@@ -364,6 +457,7 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
     ver_raw = raw.get("verification", {})
     heur_raw = raw.get("heuristics", {})
     logo_raw = raw.get("logo_two_pass", {})
+    ref_raw = raw.get("refinement", {})
 
     strategy = MaskingStrategy(mask_raw.get("strategy", MaskingStrategy.AUTO_VISION.value))
 
@@ -375,6 +469,15 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
         )
     if not (0.0 < feather_ratio <= 0.1):
         raise ConfigurationError(f"feather_sigma_ratio must be in (0.0, 0.1], got {feather_ratio}.")
+
+    diff_strength = float(comfy_raw.get("differential_diffusion_strength", 1.0))
+    if not (0.0 <= diff_strength <= 1.0):
+        raise ConfigurationError(
+            f"comfyui.differential_diffusion_strength must be in [0.0, 1.0], got {diff_strength}."
+        )
+    birefnet_model_name = str(comfy_raw.get("birefnet_model_name", "birefnet.safetensors")).strip()
+    if not birefnet_model_name:
+        raise ConfigurationError("comfyui.birefnet_model_name must be a non-empty string.")
 
     min_masked_sim = float(ver_raw.get("min_masked_similarity", 0.0))
     if not (0.0 <= min_masked_sim <= 1.0):
@@ -396,8 +499,28 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
     if not erase_prompt:
         raise ConfigurationError("logo_two_pass.erase_prompt must be a non-empty string.")
 
+    max_retries = int(ref_raw.get("max_retries", 2))
+    seed_stride = int(ref_raw.get("seed_stride", 1000))
+    typography_denoise = float(ref_raw.get("typography_denoise", 1.0))
+    lighting_denoise = float(ref_raw.get("lighting_denoise", 0.65))
+    if not (0 <= max_retries <= 5):
+        raise ConfigurationError(f"refinement.max_retries must be in [0, 5], got {max_retries}.")
+    if seed_stride < 1:
+        raise ConfigurationError(f"refinement.seed_stride must be >= 1, got {seed_stride}.")
+    if not (0.0 < typography_denoise <= 1.0):
+        raise ConfigurationError(
+            f"refinement.typography_denoise must be in (0.0, 1.0], got {typography_denoise}."
+        )
+    if not (0.0 < lighting_denoise <= 1.0):
+        raise ConfigurationError(
+            f"refinement.lighting_denoise must be in (0.0, 1.0], got {lighting_denoise}."
+        )
+
     inspector_wf_raw = pipe_raw.get(
         "inspector_workflow_path", "workflows/qwen3_vl_inspector_api.json"
+    )
+    birefnet_wf_raw = pipe_raw.get(
+        "birefnet_workflow_path", "workflows/birefnet_silhouette_api.json"
     )
 
     return PipelineConfig(
@@ -407,6 +530,7 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
             root, pipe_raw.get("workflow_path", "workflows/qwen_2_1_edit_api.json")
         ),
         inspector_workflow_path=resolve_safe_path(root, inspector_wf_raw),
+        birefnet_workflow_path=resolve_safe_path(root, birefnet_wf_raw),
         masking=MaskingConfig(
             strategy=strategy,
             mask_dilation_ratio=dilation_ratio,
@@ -421,6 +545,8 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
             cfg=float(comfy_raw.get("cfg", 1.0)),
             denoise=float(comfy_raw.get("denoise", 1.0)),
             auto_launch=bool(comfy_raw.get("auto_launch", False)),
+            differential_diffusion_strength=diff_strength,
+            birefnet_model_name=birefnet_model_name,
         ),
         verification=VerificationConfig(
             diff_amplification_factor=float(ver_raw.get("diff_amplification_factor", 4.0)),
@@ -446,5 +572,12 @@ def load_pipeline_config(config_path: Path, base_dir: Path | None = None) -> Pip
             erase_denoise=erase_denoise,
             harmonize_denoise=harmonize_denoise,
             erase_prompt=erase_prompt,
+        ),
+        refinement=RefinementConfig(
+            enabled=bool(ref_raw.get("enabled", False)),
+            max_retries=max_retries,
+            seed_stride=seed_stride,
+            typography_denoise=typography_denoise,
+            lighting_denoise=lighting_denoise,
         ),
     )

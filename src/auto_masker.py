@@ -515,9 +515,10 @@ class AutoMasker:
     def estimate_garment_perspective_skew(
         model_rgb: NDArray[np.uint8],
         target_bbox: PixelBBox,
+        subject_mask: NDArray[np.uint8] | None = None,
     ) -> float:
         """Estimate horizontal 3/4 garment surface foreshortening (+ right recedes, - left)."""
-        return estimate_garment_perspective_skew(model_rgb, target_bbox)
+        return estimate_garment_perspective_skew(model_rgb, target_bbox, subject_mask=subject_mask)
 
     @staticmethod
     def build_perspective_logo_precomposite(
@@ -528,6 +529,7 @@ class AutoMasker:
         perspective_skew: float = 0.0,
         binary_mask: NDArray[np.uint8] | None = None,
         original_model_rgb: NDArray[np.uint8] | None = None,
+        subject_mask: NDArray[np.uint8] | None = None,
     ) -> NDArray[np.uint8]:
         """Project a standalone logo onto clean fabric with 2.5D curvature, folds & relighting."""
         return project_logo_onto_garment_surface(
@@ -538,6 +540,7 @@ class AutoMasker:
             perspective_skew=perspective_skew,
             binary_mask=binary_mask,
             original_model_rgb=original_model_rgb,
+            subject_mask=subject_mask,
         )
 
     @staticmethod

@@ -38,19 +38,37 @@ class GarmentSurfaceGeometry:
     arc_strength: float
 
 
+def _resolve_band_foreground_mask(
+    model_rgb: NDArray[np.uint8],
+    y1: int,
+    y2: int,
+    subject_mask: NDArray[np.uint8] | None,
+    bg_threshold: float,
+) -> NDArray[np.bool_]:
+    """Use neural BiRefNet subject silhouette when available; fall back to corner color mask."""
+    if subject_mask is not None and subject_mask.shape[:2] == model_rgb.shape[:2]:
+        return np.asarray(subject_mask[y1:y2, :] > 127, dtype=np.bool_)
+    bg_med = sample_studio_bg_rgb(model_rgb)
+    band = model_rgb[y1:y2, :, :].astype(np.float32)
+    return compute_foreground_mask(band, bg_med, bg_threshold)
+
+
 def estimate_garment_perspective_skew(
     model_rgb: NDArray[np.uint8],
     target_bbox: PixelBBox,
+    subject_mask: NDArray[np.uint8] | None = None,
 ) -> float:
     """Estimate horizontal 3/4 garment surface foreshortening (+ right recedes, - left)."""
     h, w = model_rgb.shape[:2]
     if h < 32 or w < 32:
         return 0.0
-    bg_med = sample_studio_bg_rgb(model_rgb)
-    band = model_rgb[target_bbox.y1 : target_bbox.y2, :, :].astype(np.float32)
-    if band.size == 0:
+    if target_bbox.y2 <= target_bbox.y1:
         return 0.0
-    fg = compute_foreground_mask(band, bg_med, 24.0)
+    fg = _resolve_band_foreground_mask(
+        model_rgb, target_bbox.y1, target_bbox.y2, subject_mask, 24.0
+    )
+    if fg.size == 0:
+        return 0.0
     fg_cols = np.where(fg.mean(axis=0) > 0.25)[0]
     if fg_cols.size < max(16, int(round(w * 0.12))):
         return 0.0
@@ -133,6 +151,7 @@ def fit_garment_surface_geometry(
     target_bbox: PixelBBox,
     perspective_skew: float,
     original_model_rgb: NDArray[np.uint8] | None = None,
+    subject_mask: NDArray[np.uint8] | None = None,
 ) -> GarmentSurfaceGeometry:
     """Fit torso cylinder curvature and surface slope around target_bbox."""
     h, w = clean_model_rgb.shape[:2]
@@ -151,9 +170,9 @@ def fit_garment_surface_geometry(
             arc_strength=arc_strength,
         )
 
-    bg_med = sample_studio_bg_rgb(clean_model_rgb)
-    band = clean_model_rgb[clamped.y1 : clamped.y2, :, :].astype(np.float32)
-    fg_band = compute_foreground_mask(band, bg_med, 24.0)
+    fg_band = _resolve_band_foreground_mask(
+        clean_model_rgb, clamped.y1, clamped.y2, subject_mask, 24.0
+    )
     fg_cols = np.where(fg_band.mean(axis=0) > 0.25)[0]
 
     if fg_cols.size >= max(16, int(round(w * 0.12))):
@@ -210,6 +229,7 @@ def _compute_fold_displacement_and_shading(
     placed_w: int,
     placed_h: int,
     geometry: GarmentSurfaceGeometry,
+    subject_mask: NDArray[np.uint8] | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
     """Derive smooth cloth-fold displacement (dx, dy), shading, and fine weave texture."""
     img_h, img_w = clean_model_rgb.shape[:2]
@@ -230,9 +250,9 @@ def _compute_fold_displacement_and_shading(
         + np.float32(0.0722) * patch[..., 2],
         dtype=np.float32,
     )
-    bg_med = sample_studio_bg_rgb(clean_model_rgb)
-    band_full = clean_model_rgb[ry1:ry2, :, :].astype(np.float32)
-    fg_mask = compute_foreground_mask(band_full, bg_med, 22.0)[:, rx1:rx2]
+    fg_mask = _resolve_band_foreground_mask(clean_model_rgb, ry1, ry2, subject_mask, 22.0)[
+        :, rx1:rx2
+    ]
     if int(np.count_nonzero(fg_mask)) < 32:
         fg_mask = np.ones(lum.shape, dtype=bool)
     fg_float = fg_mask.astype(np.float32)
@@ -366,6 +386,7 @@ def project_logo_onto_garment_surface(
     perspective_skew: float = 0.0,
     binary_mask: NDArray[np.uint8] | None = None,
     original_model_rgb: NDArray[np.uint8] | None = None,
+    subject_mask: NDArray[np.uint8] | None = None,
 ) -> NDArray[np.uint8]:
     """Project a standalone logo onto clean fabric with 2.5D curvature, folds, and relighting."""
     img_h, img_w = clean_model_rgb.shape[:2]
@@ -420,6 +441,7 @@ def project_logo_onto_garment_surface(
         target_bbox=clamped_target,
         perspective_skew=perspective_skew,
         original_model_rgb=original_model_rgb,
+        subject_mask=subject_mask,
     )
     dx_fold, dy_fold, shade_patch, weave_patch = _compute_fold_displacement_and_shading(
         clean_model_rgb=clean_model_rgb,
@@ -428,6 +450,7 @@ def project_logo_onto_garment_surface(
         placed_w=placed_w,
         placed_h=placed_h,
         geometry=geometry,
+        subject_mask=subject_mask,
     )
     map_x, map_y, limb_factor = _build_surface_uv_grid(
         ox1=ox1,

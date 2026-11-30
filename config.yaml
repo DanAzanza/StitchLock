@@ -3,6 +3,7 @@ pipeline:
   outputs_dir: "outputs"
   workflow_path: "workflows/qwen_2_1_edit_api.json"
   inspector_workflow_path: "workflows/qwen3_vl_inspector_api.json"
+  birefnet_workflow_path: "workflows/birefnet_silhouette_api.json"
 
 masking:
   strategy: "auto_vision"  # Options: "auto_vision" (Qwen3-VL grounding) or "manifest_roi"
@@ -18,6 +19,8 @@ comfyui:
   cfg: 1.0
   denoise: 1.0
   auto_launch: true  # Auto-start ComfyUI Desktop / standalone backend when offline
+  differential_diffusion_strength: 1.0
+  birefnet_model_name: "birefnet.safetensors"
 
 verification:
   diff_amplification_factor: 4.0
@@ -33,3 +36,10 @@ logo_two_pass:
     masked region completely, leaving clean seamless plain garment fabric matching
     the surrounding cloth color, texture, folds, and lighting while keeping any
     overlapping foreground hood, collar, or hair completely intact.
+
+refinement:
+  enabled: false
+  max_retries: 2
+  seed_stride: 1000
+  typography_denoise: 1.0
+  lighting_denoise: 0.65

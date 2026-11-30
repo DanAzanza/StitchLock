@@ -46,7 +46,7 @@
   "7": {
     "class_type": "KSampler",
     "inputs": {
-      "model": ["3", 0],
+      "model": ["15", 0],
       "positive": ["6", 0],
       "negative": ["6", 1],
       "latent_image": ["13", 0],
@@ -106,6 +106,13 @@
       "upscale_method": "lanczos",
       "megapixels": 1.0,
       "resolution_steps": 32
+    }
+  },
+  "15": {
+    "class_type": "DifferentialDiffusion",
+    "inputs": {
+      "model": ["3", 0],
+      "strength": 1.0
     }
   }
 }
